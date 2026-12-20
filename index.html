@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scout · DMS</title>
+<meta name="theme-color" content="#1f4e6b">
+<link rel="icon" href="static/img/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="static/fonts/worksans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<script src="thema.js"></script>
+<link rel="stylesheet" href="static/style.css">
+<style>#btn-search-toggle,#btn-add,a[href$='export.csv'],#btn-pause,#btn-settings,#search{display:none!important}.brand{flex-wrap:wrap}.online-stand{flex-basis:100%;margin:0;font-size:.75rem;opacity:.7}.online-sperre{max-width:32rem;margin:18vh auto;padding:0 1.5rem;font-family:'Work Sans',system-ui,sans-serif;color:#383e42}</style>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <h1><img src="static/img/dms-zeichen.svg" alt="DMS" width="60" height="30"> Scout</h1>
+    <p class="status" id="status">Lade …</p>
+  </div>
+  <nav class="bar-actions" aria-label="Aktionen">
+    <button type="button" class="ghost" id="btn-search-toggle" aria-expanded="false" aria-controls="search">Neue Suche</button>
+    <button type="button" class="ghost" id="btn-add">Firma eintragen</button>
+    <a class="ghost button" href="/api/export.csv">CSV</a>
+    <button type="button" class="ghost" id="btn-pause">Pausieren</button>
+    <button type="button" class="ghost" id="btn-settings">Einstellungen</button>
+    <button type="button" class="ghost" id="btn-thema" aria-label="Dunkles Design" title="Hell oder dunkel">◐</button>
+  </nav>
+</header>
+
+<section class="search" id="search" hidden>
+  <form id="search-form">
+    <label>Startort <input id="start-ort" name="start_ort" placeholder="24229 Schwedeneck" required></label>
+    <label>Umkreis
+      <select id="radius" name="radius_km">
+        <option value="5">5 km</option><option value="10">10 km</option><option value="15">15 km</option>
+        <option value="25">25 km</option><option value="40">40 km</option><option value="50">50 km</option>
+      </select>
+    </label>
+    <button type="submit" id="btn-search">Betriebe suchen</button>
+    <p class="search-msg" id="search-msg"></p>
+  </form>
+</section>
+
+<div class="shell">
+  <aside class="filters" id="filters" aria-label="Filter">
+    <div class="filters-head">
+      <h2>Filter</h2>
+      <button type="button" class="link" id="f-reset">Zurücksetzen</button>
+    </div>
+
+    <label class="field">Suche
+      <input type="search" id="f-text" placeholder="Name, Branche, Ort, Domain">
+    </label>
+
+    <fieldset class="field call-filters">
+      <legend>Zum Anrufen</legend>
+      <div class="field-row">
+        <label class="mini">Merkliste
+          <select id="f-merk">
+            <option value="">egal</option>
+            <option value="gut">Mit Stern</option>
+            <option value="machen">Will ich machen</option>
+            <option value="beide">Stern + machen</option>
+            <option value="auswahl">Gemerkt + interessant</option>
+            <option value="nein">Nicht gemerkt</option>
+          </select>
+        </label>
+        <label class="mini">Status
+          <select id="f-status">
+            <option value="">egal</option>
+            <option value="neu">Neu</option>
+            <option value="interessant">Interessant</option>
+            <option value="kontaktiert">Kontaktiert</option>
+            <option value="angebot">Angebot</option>
+            <option value="kunde">Kunde</option>
+          </select>
+        </label>
+        <label class="mini">Erreichbar
+          <select id="f-erreich">
+            <option value="">egal</option>
+            <option value="jetzt">Jetzt gut anrufen</option>
+            <option value="heute">Heute noch gut</option>
+            <option value="offen">Jetzt geöffnet</option>
+          </select>
+        </label>
+        <label class="mini">Anruf
+          <select id="f-anruf">
+            <option value="">egal</option>
+            <option value="offen">Noch offen</option>
+            <option value="nie">Noch nicht angerufen</option>
+            <option value="nochmal">Nochmal anrufen</option>
+            <option value="faellig">Rückruf fällig</option>
+            <option value="positiv">Läuft gut</option>
+            <option value="absage">Absage</option>
+          </select>
+        </label>
+      </div>
+      <button type="button" class="ghost small" id="btn-call-now">Jetzt anrufen</button>
+    </fieldset>
+
+    <fieldset class="field fit-filters">
+      <legend>Passt jetzt<span class="legend-hint">Wer wirklich eine neue Seite braucht und gerade kauft</span></legend>
+      <div class="field-row">
+        <label class="mini">Bedarf
+          <select id="f-bedarf">
+            <option value="">egal</option>
+            <option value="deutlich">ab deutlich</option>
+            <option value="dringend">nur dringend</option>
+          </select>
+        </label>
+        <label class="mini">Pflege
+          <select id="f-pflege">
+            <option value="">egal</option>
+            <option value="ohne_hoch">ohne viel Pflege</option>
+            <option value="leicht">nur pflegeleicht</option>
+          </select>
+        </label>
+        <label class="mini">Kaufzeit
+          <select id="f-kauf">
+            <option value="">egal</option>
+            <option value="geht">passt gerade</option>
+            <option value="jetzt">beste Zeit jetzt</option>
+          </select>
+        </label>
+        <label class="mini">Note bis
+          <select id="f-note">
+            <option value="">egal</option>
+            <option value="80">80 von 100</option>
+            <option value="65">65 von 100</option>
+            <option value="50">50 von 100</option>
+          </select>
+        </label>
+      </div>
+    </fieldset>
+
+    <fieldset class="field">
+      <legend>Website</legend>
+      <div class="segmented" data-filter="website">
+        <button type="button" data-value="mit">Vorhanden</button>
+        <button type="button" data-value="ohne">Keine</button>
+        <button type="button" data-value="alle">Alle</button>
+      </div>
+    </fieldset>
+
+    <fieldset class="field">
+      <legend>Verkaufschance</legend>
+      <div class="segmented" data-filter="chance">
+        <button type="button" data-value="gut">Gut</button>
+        <button type="button" data-value="mittel">Ab mittel</button>
+        <button type="button" data-value="alle">Alle</button>
+      </div>
+    </fieldset>
+
+    <fieldset class="field">
+      <legend>Art der Website</legend>
+      <div class="checks" id="f-kategorien"></div>
+    </fieldset>
+
+    <div class="field-row">
+      <label class="field">Branche <select id="f-branche"><option value="">Alle</option></select></label>
+      <label class="field">Ort <select id="f-ort"><option value="">Alle</option></select></label>
+    </div>
+
+    <label class="field">Max. Entfernung in km <input type="number" id="f-km" min="0" max="100" inputmode="numeric" placeholder="beliebig"></label>
+
+    <fieldset class="field">
+      <legend>Mindestens</legend>
+      <div class="field-row three">
+        <label class="mini">Zahlungskraft <select id="f-kapital"><option value="0">egal</option><option value="50">50</option><option value="65">65</option></select></label>
+        <label class="mini">Optimierbar <select id="f-optimierbar"><option value="0">egal</option><option value="60">60</option><option value="75">75</option></select></label>
+        <label class="mini">Erreichbar <select id="f-erreichbar"><option value="0">egal</option><option value="50">50</option><option value="75">75</option></select></label>
+      </div>
+    </fieldset>
+
+    <fieldset class="field">
+      <legend>Merkmale</legend>
+      <div class="chips" role="group" aria-label="Merkmale">
+        <label><input type="checkbox" data-flag="telefon"> Telefon bekannt</label>
+        <label><input type="checkbox" data-flag="email"> E-Mail bekannt</label>
+        <label><input type="checkbox" data-flag="nomobil"> Nicht mobil</label>
+        <label><input type="checkbox" data-flag="nohttps"> Ohne HTTPS</label>
+        <label><input type="checkbox" data-flag="baukasten"> Baukasten</label>
+        <label><input type="checkbox" data-flag="veraltet"> Veraltet</label>
+        <label><input type="checkbox" data-flag="noformular"> Ohne Formular</label>
+        <label><input type="checkbox" data-flag="nokarte"> Ohne Karte</label>
+        <label><input type="checkbox" data-flag="shop"> Mit Shop</label>
+        <label><input type="checkbox" data-flag="noshop"> Ohne Shop</label>
+        <label><input type="checkbox" data-flag="langsam"> Langsam</label>
+      </div>
+    </fieldset>
+  </aside>
+
+  <main class="main">
+    <div class="tabs" role="tablist" aria-label="Ansicht" id="tabs">
+      <button type="button" role="tab" data-view="alle">Alle <span class="count"></span></button>
+      <button type="button" role="tab" data-view="gut">Merkliste <span class="count"></span></button>
+      <button type="button" role="tab" data-view="machen">Will ich machen <span class="count"></span></button>
+      <button type="button" role="tab" data-view="anrufen">Anrufen <span class="count"></span></button>
+      <button type="button" role="tab" data-view="kontakt">In Kontakt <span class="count"></span></button>
+      <button type="button" role="tab" data-view="kunde">Kunden <span class="count"></span></button>
+      <button type="button" role="tab" data-view="abgelehnt">Abgelehnt <span class="count"></span></button>
+    </div>
+
+    <div class="list-head">
+      <p class="count-line" id="count"></p>
+      <button type="button" class="ghost small" id="btn-filters" aria-controls="filters" aria-expanded="false">Filter</button>
+      <label class="sort">Sortieren
+        <select id="sort">
+          <option value="chance">Verkaufschance</option>
+          <option value="kauf">Kaufzeit</option>
+          <option value="note">Website-Note (schlechteste zuerst)</option>
+          <option value="pflege">Wenig Pflege zuerst</option>
+          <option value="bedarf">Optimierungsbedarf</option>
+          <option value="kapital">Zahlungskraft</option>
+          <option value="erreichbar">Erreichbarkeit</option>
+          <option value="distanz_km">Entfernung</option>
+          <option value="preis_bis">Preis</option>
+          <option value="name">Name</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="table-wrap">
+      <table id="table">
+        <thead>
+          <tr>
+            <th class="col-star"><span class="sr-only">Merken</span></th>
+            <th class="col-chance">Chance</th>
+            <th>Betrieb</th>
+            <th>Website</th>
+            <th class="col-fit">Bedarf und Zeit</th>
+            <th class="col-tags">Auffällig</th>
+            <th class="num col-price">Preis</th>
+            <th class="col-status">Status</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="empty" id="empty" hidden></div>
+    </div>
+  </main>
+</div>
+
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="detail" aria-label="Details" hidden tabindex="-1"></aside>
+
+<dialog id="dlg-settings">
+  <form method="dialog" id="settings-form">
+    <h2>Einstellungen</h2>
+    <label>Vault-Ordner <input name="vault_path"></label>
+    <fieldset>
+      <legend>Keys (optional)</legend>
+      <label>Google Places API <input name="google_key" autocomplete="off"></label>
+      <p class="hint">Mehr Betriebe mit Bewertungen und Telefonnummern. Braucht ein Google-Cloud-Konto, ein Freikontingent gibt es jeden Monat.</p>
+      <label>PageSpeed API <input name="pagespeed_key" autocomplete="off"></label>
+      <p class="hint">Kostenlos, für Ladezeit-Werte und Screenshots nötig. Key holen: console.cloud.google.com, „PageSpeed Insights API“ aktivieren, API-Schlüssel erstellen.</p>
+      <label>Groq <input name="groq_key" autocomplete="off"></label>
+      <p class="hint">Für persönliche Vorschläge und Anschreiben. Ohne Key gibt es Textbausteine.</p>
+    </fieldset>
+    <label class="inline"><input type="checkbox" name="pagespeed_aktiv"> PageSpeed-Messung und Screenshot</label>
+    <label class="inline"><input type="checkbox" name="ausschluss_marken"> Ketten und Filialen ausblenden</label>
+    <label>Dein Name am Telefon <input name="mein_name"></label>
+    <label>So stellst du dich vor <input name="vorstellung"></label>
+    <p class="hint">Steht im Gesprächsleitfaden und im Brief als zweiter Satz.</p>
+    <label>Voller Name für Briefe <input name="mein_voller_name"></label>
+    <label>Ort im Briefdatum <input name="brief_ort"></label>
+    <label>Kontaktzeile unter dem Brief <input name="kontakt_zeile" placeholder="Telefon · E-Mail · Website"></label>
+    <p class="hint">Steht unter Brief und Website-Check. Leer lassen, dann steht dort ein Platzhalter.</p>
+    <label>Seiten pro Website einlesen <input name="max_seiten_crawl" type="number" min="1" max="30"></label>
+    <label>Branchen für die Google-Suche (eine pro Zeile) <textarea name="branchen" rows="5"></textarea></label>
+    <fieldset>
+      <legend>Preistabelle (Euro)</legend>
+      <p class="hint">Standard sind die Preise der DMS-Website. Zum Vergleich, übliche Preise 2026: One-Pager beim Freelancer 500 bis 1.500 €, bei Agenturen 1.000 bis 3.000 €. Firmenwebsite beim Freelancer 800 bis 3.000 €, bei Agenturen 2.000 bis 8.000 €. Nach dem Speichern werden alle Preise neu berechnet.</p>
+      <table class="prices" id="price-table"></table>
+    </fieldset>
+    <div class="dialog-actions">
+      <button type="button" class="ghost" id="settings-cancel">Abbrechen</button>
+      <button type="submit" value="save">Speichern</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-add">
+  <form method="dialog" id="add-form">
+    <h2>Firma eintragen</h2>
+    <label>Name <input name="name" required></label>
+    <label>Website <input name="website" placeholder="leer lassen, wenn es keine gibt"></label>
+    <label>Branche <input name="branche"></label>
+    <label>Ort <input name="ort"></label>
+    <label>Telefon <input name="telefon"></label>
+    <div class="dialog-actions">
+      <button type="button" class="ghost" id="add-cancel">Abbrechen</button>
+      <button type="submit" value="save">Eintragen und analysieren</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="online.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>
