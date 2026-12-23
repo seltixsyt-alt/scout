@@ -21,9 +21,10 @@
     <p class="status" id="status">Lade …</p>
   </div>
   <nav class="bar-actions" aria-label="Aktionen">
-    <button type="button" class="ghost" id="btn-search-toggle" aria-expanded="false" aria-controls="search">Neue Suche</button>
+    <button type="button" class="ghost" id="btn-search-toggle" aria-expanded="false" aria-controls="search">Region suchen</button>
     <button type="button" class="ghost" id="btn-add">Firma eintragen</button>
     <a class="ghost button" href="/api/export.csv">CSV</a>
+    <button type="button" class="ghost" id="btn-news">Meldungen <span class="count" id="news-count"></span></button>
     <button type="button" class="ghost" id="btn-pause">Pausieren</button>
     <button type="button" class="ghost" id="btn-settings">Einstellungen</button>
     <button type="button" class="ghost" id="btn-thema" aria-label="Dunkles Design" title="Hell oder dunkel">◐</button>
@@ -32,16 +33,23 @@
 
 <section class="search" id="search" hidden>
   <form id="search-form">
-    <label>Startort <input id="start-ort" name="start_ort" placeholder="24229 Schwedeneck" required></label>
+    <label>Ort oder Postleitzahl <input id="start-ort" name="start_ort" placeholder="z. B. Eckernförde oder 24340" required autocomplete="off"></label>
     <label>Umkreis
       <select id="radius" name="radius_km">
         <option value="5">5 km</option><option value="10">10 km</option><option value="15">15 km</option>
         <option value="25">25 km</option><option value="40">40 km</option><option value="50">50 km</option>
+        <option value="75">75 km</option><option value="100">100 km</option>
       </select>
     </label>
     <button type="submit" id="btn-search">Betriebe suchen</button>
+    <fieldset class="search-groups">
+      <legend>Welche Betriebe? Nichts ausgewählt heißt alle.</legend>
+      <div class="chips" id="search-groups"></div>
+    </fieldset>
+    <div class="places" id="places" hidden></div>
     <p class="search-msg" id="search-msg"></p>
   </form>
+  <div class="regions" id="regions"></div>
 </section>
 
 <div class="shell">
@@ -53,6 +61,10 @@
 
     <label class="field">Suche
       <input type="search" id="f-text" placeholder="Name, Branche, Ort, Domain">
+    </label>
+
+    <label class="field">Region
+      <select id="f-region"><option value="">Alle Regionen</option></select>
     </label>
 
     <fieldset class="field call-filters">
@@ -164,7 +176,7 @@
       <label class="field">Ort <select id="f-ort"><option value="">Alle</option></select></label>
     </div>
 
-    <label class="field">Max. Entfernung in km <input type="number" id="f-km" min="0" max="100" inputmode="numeric" placeholder="beliebig"></label>
+    <label class="field"><span id="km-label">Max. Entfernung in km</span> <input type="number" id="f-km" min="0" max="100" inputmode="numeric" placeholder="beliebig"></label>
 
     <fieldset class="field">
       <legend>Mindestens</legend>
@@ -202,10 +214,13 @@
       <button type="button" role="tab" data-view="kontakt">In Kontakt <span class="count"></span></button>
       <button type="button" role="tab" data-view="kunde">Kunden <span class="count"></span></button>
       <button type="button" role="tab" data-view="abgelehnt">Abgelehnt <span class="count"></span></button>
+      <button type="button" role="tab" data-view="aussortiert">Aussortiert <span class="count"></span></button>
+      <button type="button" role="tab" data-view="erfolg">Erfolg</button>
     </div>
 
     <div class="list-head">
       <p class="count-line" id="count"></p>
+      <button type="button" class="ghost small" id="btn-select" aria-pressed="false">Auswählen</button>
       <button type="button" class="ghost small" id="btn-filters" aria-controls="filters" aria-expanded="false">Filter</button>
       <label class="sort">Sortieren
         <select id="sort">
@@ -223,6 +238,8 @@
       </label>
     </div>
 
+    <div class="chips reason-chips" id="reasons" role="group" aria-label="Grund" hidden></div>
+    <section class="erfolg" id="erfolg" hidden></section>
     <div class="table-wrap">
       <table id="table">
         <thead>
@@ -244,6 +261,7 @@
   </main>
 </div>
 
+<div class="bulk" id="bulk" role="region" aria-label="Auswahl" hidden></div>
 <div class="scrim" id="scrim" hidden></div>
 <aside class="drawer" id="detail" aria-label="Details" hidden tabindex="-1"></aside>
 
@@ -260,6 +278,12 @@
       <label>Groq <input name="groq_key" autocomplete="off"></label>
       <p class="hint">Für persönliche Vorschläge und Anschreiben. Ohne Key gibt es Textbausteine.</p>
     </fieldset>
+    <label>Zuhause, von hier zählt die Entfernung <input name="heim_ort"></label>
+    <label>Websites automatisch neu prüfen
+      <select name="auto_pruefung_tage"><option value="0">aus</option><option value="7">jede Woche</option><option value="14">alle zwei Wochen</option><option value="30">jeden Monat</option><option value="90">alle drei Monate</option></select>
+    </label>
+    <p class="hint">Läuft, solange der Scout an ist. Du bekommst eine Meldung, wenn eine Seite offline geht, schlechter wird oder neu gemacht wurde.</p>
+    <label class="inline"><input type="checkbox" name="tief_automatisch"> Unklare Fälle gleich im Browser genau prüfen</label>
     <label class="inline"><input type="checkbox" name="pagespeed_aktiv"> PageSpeed-Messung und Screenshot</label>
     <label class="inline"><input type="checkbox" name="ausschluss_marken"> Ketten und Filialen ausblenden</label>
     <label>Dein Name am Telefon <input name="mein_name"></label>
@@ -283,6 +307,16 @@
   </form>
 </dialog>
 
+<dialog id="dlg-news">
+  <h2>Meldungen</h2>
+  <p class="hint" id="news-hint"></p>
+  <ul class="news" id="news"></ul>
+  <div class="dialog-actions">
+    <button type="button" class="ghost" id="news-read">Alle als gelesen markieren</button>
+    <button type="button" id="news-close">Schließen</button>
+  </div>
+</dialog>
+
 <dialog id="dlg-add">
   <form method="dialog" id="add-form">
     <h2>Firma eintragen</h2>
@@ -300,6 +334,7 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="online.js"></script>
+<script src="static/erfolg.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

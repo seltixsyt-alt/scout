@@ -10,7 +10,7 @@ const STATUS_LABELS = {
 const CATEGORY_LABELS = {
   onepager: "One-Pager", klein: "Kleine Website", firmenseite: "Firmenseite", gross: "Große Website",
   shop: "Mit Shop", offline: "Offline", geparkt: "Baustelle/Parkseite",
-  keine_website: "Keine Website", nur_social: "Nur Social Media", fremde_seite: "Nur fremde Seite",
+  keine_website: "Keine Website", nur_social: "Nur Social Media", fremde_seite: "Nur fremde Seite", gesperrt: "Nicht prüfbar",
 };
 const NO_SITE = ["keine_website", "nur_social", "fremde_seite"];
 const CRITERIA = [
@@ -27,12 +27,12 @@ const STORE_KEY = "scout-filter-v3";
 const NEED_LABELS = { dringend: "Dringend", deutlich: "Deutlich", gering: "Wenig Bedarf", ok: "Seite ist ok" };
 const NEED_RANK = { dringend: 3, deutlich: 2, gering: 1, ok: 0 };
 const CARE_LABELS = { leicht: "pflegeleicht", mittel: "etwas Pflege", hoch: "viel Pflege" };
-let WISSEN = { kategorien: {}, monate: ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"], saison_quellen: [] };
+let WISSEN = { aussortiert: {}, wege: { telefon: "Anruf" }, gruppen: {}, meldungen: {}, kategorien: {}, monate: ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"], saison_quellen: [] };
 
 // Anrufergebnisse kommen vom Server (/api/anruf-ergebnisse), Gruppen bestimmen Farbe und Filter
 let ERGEBNISSE = [];
 const GROUP_TITLES = { offen: "Nicht erreicht", positiv: "Läuft gut", spaeter: "Später", absage: "Absage" };
-const NOCHMAL = new Set(["", "nicht_erreicht", "mailbox", "mailbox_nachricht", "chef_nicht_da", "rueckruf", "spaeter"]);
+const NOCHMAL = new Set(["", "nicht_erreicht", "mailbox", "mailbox_nachricht", "chef_nicht_da", "rueckruf", "spaeter", "unterlagen"]);
 const resultLabel = (key) => (ERGEBNISSE.find((e) => e.key === key) || {}).label || "";
 const resultGroup = (key) => (ERGEBNISSE.find((e) => e.key === key) || {}).gruppe || "";
 const WUNSCH_FUNKTIONEN = ["Startseite", "Leistungen", "Speisekarte", "Galerie", "Über uns", "Team", "Kontaktformular",
@@ -43,7 +43,7 @@ const INHALTE = ["Logo", "Fotos", "Texte", "Domain", "Hosting"];
 const DEFAULT_FILTER = {
   view: "alle", website: "mit", chance: "alle", text: "", kategorien: [], branche: "", ort: "", km: "",
   kapital: "0", optimierbar: "0", erreichbar: "0", anruf: "", merk: "", status: "", erreich: "", flags: [], sort: "chance",
-  bedarf: "deutlich", pflege: "", kauf: "", note: "",
+  bedarf: "deutlich", pflege: "", kauf: "", note: "", region: "", grund: "",
 };
 
 let firmen = [];
@@ -52,6 +52,9 @@ let filter = loadFilter();
 let selectedId = null;
 let settingsCache = null;
 let loaded = false;
+let regionen = [];
+// Auswahl-Modus für mehrere Betriebe: null = aus, sonst die ausgewählten ids
+let picked = null;
 
 function loadFilter() {
   try {
@@ -104,6 +107,7 @@ $("#btn-thema").addEventListener("click", () => setTheme(document.documentElemen
 
 /* ---------- Status und Suche ---------- */
 
+let busy = false;
 async function refreshStatus() {
   let s;
   try { s = await api("/api/status"); } catch { $("#status").textContent = "Server nicht erreichbar"; return; }
@@ -111,6 +115,11 @@ async function refreshStatus() {
   const parts = [`${a.fertig || 0} Betriebe analysiert`];
   const waiting = (a.offen || 0) + (a.laeuft || 0);
   if (waiting) parts.push(`${waiting} in Arbeit`);
+  const deep = s.tief || {};
+  if (deep.offen) parts.push(deep.name ? `genau: ${deep.name} (${deep.schritt})${deep.offen > 1 ? `, noch ${deep.offen - 1}` : ""}` : `${deep.offen} genaue Prüfungen warten`);
+  busy = Boolean(waiting || deep.offen);
+  $("#news-count").textContent = s.meldungen || "";
+  if (JSON.stringify(s.regionen || []) !== JSON.stringify(regionen)) { regionen = s.regionen || []; fillRegions(); if (loaded) render(); }
   if (a.fehler) parts.push(`${a.fehler} Fehler`);
   if (s.pausiert) parts.push("pausiert");
   const ps = s.pagespeed || {};
@@ -124,7 +133,6 @@ async function refreshStatus() {
   $("#status").textContent = parts.join(" | ");
   $("#btn-pause").textContent = s.pausiert ? "Weiter" : "Pausieren";
   $("#btn-pause").dataset.paused = s.pausiert ? "1" : "";
-  if (document.activeElement !== $("#start-ort") && !$("#start-ort").value) $("#start-ort").value = s.start_ort;
   if (!$("#radius").dataset.touched) setRadius(s.radius_km);
   $("#btn-search").disabled = s.suche.laeuft;
   let msg = s.suche.meldung || "";
@@ -146,13 +154,77 @@ $("#btn-search-toggle").addEventListener("click", (e) => {
   if (!panel.hidden) $("#start-ort").focus();
 });
 
+// Erst den Ort klären, dann suchen. "Neustadt" gibt es über zwanzig Mal
 $("#search-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const box = $("#places");
+  box.hidden = true;
   try {
-    await api("/api/suche", { method: "POST", body: { start_ort: $("#start-ort").value, radius_km: Number($("#radius").value) } });
-    toast("Suchlauf gestartet");
+    const places = await api(`/api/orte?q=${encodeURIComponent($("#start-ort").value)}`);
+    if (!places.length) { toast("Diesen Ort finde ich nicht. Versuch es mit der Postleitzahl."); return; }
+    if (places.length === 1) { await startSearch(places[0]); return; }
+    box.innerHTML = `<p>Welcher Ort ist gemeint?</p>` + places.map((p, i) =>
+      `<button type="button" class="ghost" data-place="${i}">${esc([p.plz, p.name].filter(Boolean).join(" "))}<span class="muted">${esc(p.zusatz)}</span></button>`).join("");
+    $$("[data-place]", box).forEach((b) => { b.onclick = () => startSearch(places[Number(b.dataset.place)]); });
+    box.hidden = false;
+  } catch (err) { toast(err.message); }
+});
+
+async function startSearch(place) {
+  $("#places").hidden = true;
+  try {
+    await api("/api/suche", { method: "POST", body: { start_ort: place.name, lat: place.lat, lon: place.lon, radius_km: Number($("#radius").value),
+      gruppen: $$("#search-groups input:checked").map((i) => i.value) } });
+    toast(`Suche rund um ${place.name} gestartet`);
     refreshStatus();
   } catch (err) { toast(err.message); }
+}
+
+function fillRegions() {
+  $("#f-region").innerHTML = '<option value="">Alle Regionen</option>' +
+    regionen.map((r) => `<option value="${r.id}">${esc(r.name)}, ${r.radius_km} km</option>`).join("");
+  if (!regionen.some((r) => String(r.id) === filter.region)) filter.region = "";
+  $("#f-region").value = filter.region;
+  $("#regions").innerHTML = regionen.length ? `<p class="muted small-text">Schon durchsucht</p>` + regionen.map((r) =>
+    `<span class="region"><button type="button" class="ghost small" data-again="${r.id}" title="Nochmal suchen, neue Betriebe kommen dazu">${esc(r.name)} ${r.radius_km} km</button><button type="button" class="close small-x" data-region-del="${r.id}" aria-label="${esc(r.name)} aus der Liste nehmen" title="Aus der Liste nehmen, die Betriebe bleiben">×</button></span>`).join("") : "";
+}
+$("#regions").addEventListener("click", async (e) => {
+  const again = e.target.closest("[data-again]"), del = e.target.closest("[data-region-del]");
+  try {
+    if (again) {
+      const r = regionen.find((x) => x.id === Number(again.dataset.again));
+      setRadius(r.radius_km);
+      await startSearch(r);
+    }
+    if (del) { await api(`/api/regionen/${del.dataset.regionDel}`, { method: "DELETE" }); refreshStatus(); }
+  } catch (err) { toast(err.message); }
+});
+
+/* ---------- Meldungen aus der automatischen Prüfung ---------- */
+
+async function showNews() {
+  const list = await api("/api/meldungen");
+  $("#news-hint").textContent = list.length ? "Klick auf eine Meldung öffnet den Betrieb."
+    : "Noch nichts passiert. Hier steht, wenn eine Website offline geht, schlechter wird oder neu gemacht wurde.";
+  $("#news").innerHTML = list.map((m) => `<li class="${m.gelesen ? "" : "neu"}"><button type="button" data-news="${m.id}" data-firma="${m.firma_id}">
+    <span class="n-head"><strong>${esc(m.name)}</strong><span class="tag ${m.art === "wieder_da" || m.art === "neu_gemacht" ? "info" : "bad"}">${esc(WISSEN.meldungen[m.art] || m.art)}</span></span>
+    <span>${esc(m.text)}</span><span class="muted small-text">${new Date(m.zeit * 1000).toLocaleDateString("de-DE")}</span></button></li>`).join("");
+  if (!$("#dlg-news").open) $("#dlg-news").showModal();
+}
+$("#btn-news").addEventListener("click", () => showNews().catch((err) => toast(err.message)));
+$("#news-close").addEventListener("click", () => $("#dlg-news").close());
+$("#news-read").addEventListener("click", async () => {
+  await api("/api/meldungen/gelesen", { method: "POST", body: {} });
+  await showNews();
+  refreshStatus();
+});
+$("#news").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-news]");
+  if (!b) return;
+  await api("/api/meldungen/gelesen", { method: "POST", body: { id: Number(b.dataset.news) } });
+  $("#dlg-news").close();
+  refreshStatus();
+  showDetail(Number(b.dataset.firma));
 });
 
 $("#btn-pause").addEventListener("click", async () => {
@@ -162,6 +234,8 @@ $("#btn-pause").addEventListener("click", async () => {
 
 /* ---------- Daten ---------- */
 
+const detailState = (f) => `${f.analyse_status}|${f.scan_art || ""}|${f.geprueft_am || ""}`;
+
 async function loadFirmen() {
   try { firmen = await api("/api/firmen"); } catch { return; }
   loaded = true;
@@ -169,7 +243,9 @@ async function loadFirmen() {
   render();
   if (selectedId) {
     const current = firmen.find((f) => f.id === selectedId);
-    if (current && $("#detail").dataset.state !== current.analyse_status) showDetail(selectedId, true);
+    // Nicht neu aufbauen, während jemand tippt, sonst ist der Text weg
+    const typing = $("#detail").contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+    if (current && !typing && $("#detail").dataset.state !== detailState(current)) showDetail(selectedId, true);
   }
 }
 
@@ -205,19 +281,21 @@ function websiteMatch(f) {
 
 function viewMatch(f, view) {
   switch (view) {
-    case "gut": return f.merkliste === "gut";
-    case "machen": return f.merkliste === "machen";
+    case "gut": return f.merkliste === "gut" && !f.aussortiert;
+    case "machen": return f.merkliste === "machen" && !f.aussortiert;
     case "anrufen": return toCall(f);
     case "kontakt": return f.status === "kontaktiert" || f.status === "angebot";
     case "kunde": return f.status === "kunde";
-    case "abgelehnt": return f.status === "abgelehnt";
-    default: return f.status !== "abgelehnt";
+    case "abgelehnt": return f.status === "abgelehnt" && !f.aussortiert;
+    case "aussortiert": return Boolean(f.aussortiert) && (!filter.grund || f.aussortiert === filter.grund);
+    case "erfolg": return false;
+    default: return f.status !== "abgelehnt" && !f.aussortiert;
   }
 }
 
 // Anrufliste: gemerkte oder interessante Betriebe mit Telefon, die noch (oder wieder) angerufen werden sollen
 function toCall(f) {
-  if (["abgelehnt", "kunde", "angebot"].includes(f.status) || !f.telefon) return false;
+  if (["abgelehnt", "kunde", "angebot"].includes(f.status) || f.aussortiert || !f.telefon) return false;
   if (!f.merkliste && !["interessant", "kontaktiert"].includes(f.status)) return false;
   return NOCHMAL.has(f.anruf_ergebnis || "");
 }
@@ -281,7 +359,15 @@ const FLAG_TESTS = {
   langsam: (f) => f.speed != null && f.speed < 50,
 };
 
+// Luftlinie in km, für den Filter nach Region
+function distance(lat1, lon1, lat2, lon2) {
+  const rad = Math.PI / 180;
+  const a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lon2 - lon1) * rad / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(a));
+}
+
 function filtered(view = filter.view) {
+  const region = regionen.find((r) => String(r.id) === filter.region);
   const text = filter.text.trim().toLowerCase();
   const maxKm = filter.km === "" ? Infinity : Number(filter.km);
   // In den eigenen Listen (Merkliste, Kontakt …) zählt nur die Ansicht, nicht die übrigen Filter
@@ -294,7 +380,10 @@ function filtered(view = filter.view) {
     if (filter.kategorien.length && !filter.kategorien.includes(f.kategorie)) return false;
     if (filter.branche && f.branche !== filter.branche) return false;
     if (filter.ort && f.ort !== filter.ort) return false;
-    if (maxKm !== Infinity && (f.distanz_km == null || f.distanz_km > maxKm)) return false;
+    if (region) {
+      const away = f.lat ? distance(region.lat, region.lon, f.lat, f.lon) : Infinity;
+      if (away > Math.min(region.radius_km, maxKm)) return false;
+    } else if (maxKm !== Infinity && (f.distanz_km == null || f.distanz_km > maxKm)) return false;
     if ((f.kapital ?? 0) < Number(filter.kapital)) return false;
     if ((f.optimierbar ?? 0) < Number(filter.optimierbar)) return false;
     if ((f.erreichbar ?? 0) < Number(filter.erreichbar)) return false;
@@ -326,8 +415,10 @@ function applyFilterUI() {
   });
   $("#f-text").value = filter.text;
   $("#f-km").value = filter.km;
+  $("#f-region").value = filter.region;
+  $("#km-label").textContent = filter.region ? "Umkreis um die Ortsmitte in km" : "Max. Entfernung von dir in km";
   FILTER_SELECTS.forEach((k) => { $(`#f-${k}`).value = filter[k]; });
-  $$(".chips input").forEach((i) => { i.checked = filter.flags.includes(i.dataset.flag); });
+  $$(".filters .chips input").forEach((i) => { i.checked = filter.flags.includes(i.dataset.flag); });
   $("#sort").value = filter.sort;
   $$("#tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === filter.view)));
   $("#filters").classList.toggle("dimmed", filter.view !== "alle");
@@ -349,11 +440,12 @@ $$(".segmented").forEach((seg) => seg.addEventListener("click", (e) => {
 }));
 $("#f-text").addEventListener("input", (e) => update({ text: e.target.value }));
 $("#f-km").addEventListener("input", (e) => update({ km: e.target.value }));
+$("#f-region").addEventListener("change", (e) => update({ region: e.target.value }));
 $("#f-branche").addEventListener("change", (e) => update({ branche: e.target.value }));
 $("#f-ort").addEventListener("change", (e) => update({ ort: e.target.value }));
 FILTER_SELECTS.forEach((k) => $(`#f-${k}`).addEventListener("change", (e) => update({ [k]: e.target.value })));
 $("#f-kategorien").addEventListener("change", () => update({ kategorien: $$("#f-kategorien input:checked").map((i) => i.value) }));
-$$(".chips input").forEach((i) => i.addEventListener("change", () => update({ flags: $$(".chips input:checked").map((x) => x.dataset.flag) })));
+$$(".filters .chips input").forEach((i) => i.addEventListener("change", () => update({ flags: $$(".filters .chips input:checked").map((x) => x.dataset.flag) })));
 $("#sort").addEventListener("change", (e) => update({ sort: e.target.value }));
 $("#f-reset").addEventListener("click", () => { filter = { ...DEFAULT_FILTER }; saveFilter(); applyFilterUI(); fillOptions(); render(); });
 // Ein Klick stellt alles fürs Telefonieren ein: ausgewählte Betriebe mit Nummer, noch offen, jetzt gut erreichbar
@@ -367,7 +459,7 @@ $("#btn-call-now").addEventListener("click", () => {
 
 $("#tabs").addEventListener("click", (e) => {
   const tab = e.target.closest("button[data-view]");
-  if (tab) update({ view: tab.dataset.view });
+  if (tab) { stopPicking(); update({ view: tab.dataset.view, grund: "" }); }
 });
 $("#btn-filters").addEventListener("click", (e) => {
   const open = $("#filters").classList.toggle("open");
@@ -451,7 +543,9 @@ const when = (iso) => {
 };
 
 function statusCell(f) {
-  let html = `<span class="status-pill ${f.status}">${esc(STATUS_LABELS[f.status] || f.status)}</span>`;
+  let html = `<span class="status-pill ${f.status}">${esc(f.aussortiert ? WISSEN.aussortiert[f.aussortiert] || "Aussortiert" : STATUS_LABELS[f.status] || f.status)}</span>`;
+  if (f.scan_art) html += '<span class="sub">genaue Prüfung läuft</span>';
+  else if (f.ausfall) html += '<span class="sub due">gerade nicht erreichbar</span>';
   if (f.anruf_ergebnis) html += `<span class="call-res ${resultGroup(f.anruf_ergebnis)}">${esc(resultLabel(f.anruf_ergebnis))}</span>`;
   if (filter.erreich || filter.view === "anrufen") {
     const r = reach(f);
@@ -472,22 +566,33 @@ function emptyState(view) {
     anrufen: ["Niemand anzurufen", "Hier landen gemerkte Betriebe mit Telefonnummer, bis ein Anruf ein Ergebnis hat."],
     kontakt: ["Noch niemand kontaktiert", "Setz in den Details den Status auf „Kontaktiert“ oder „Angebot“."],
     kunde: ["Noch keine Kunden", "Das kommt noch."],
-    abgelehnt: ["Keine Absagen", ""],
+    abgelehnt: ["Keine Absagen", "Hier stehen Betriebe, die Nein gesagt haben. Was du selbst nicht machen willst, liegt unter „Aussortiert“."],
+    aussortiert: ["Nichts aussortiert", "Oben auf „Auswählen“ klicken, Betriebe anhaken und einen Grund wählen."],
   };
   if (!loaded) return "";
-  if (!firmen.length) return '<strong>Noch keine Betriebe</strong>Oben auf „Neue Suche“ klicken und einen Startort eingeben.';
+  if (!firmen.length) return '<strong>Noch keine Betriebe</strong>Oben auf „Region suchen“ klicken und einen Ort eingeben.';
   const [title, body] = texts[view] || ["Keine Treffer", "Mit diesen Filtern passt kein Betrieb."];
   const reset = view === "alle" ? '<br><button type="button" class="ghost" data-reset>Filter zurücksetzen</button>' : "";
   return `<strong>${title}</strong>${body}${reset}`;
 }
 
 function render() {
+  const success = filter.view === "erfolg";
+  $("#erfolg").hidden = !success;
+  $(".table-wrap").hidden = success;
+  $(".list-head").hidden = success;
+  if (success) $("#erfolg").innerHTML = loaded ? erfolgHtml() : "";
+  renderReasons();
+  renderBulk();
   const list = sorted(filtered());
-  const total = filter.view === "alle" ? firmen.filter((f) => websiteMatch(f) && f.status !== "abgelehnt").length : list.length;
+  const total = filter.view === "alle" ? firmen.filter((f) => websiteMatch(f) && viewMatch(f, "alle")).length : list.length;
   $("#count").textContent = filter.view === "alle" ? `${list.length} von ${total} Betrieben` : `${list.length} Betriebe`;
   $$("#tabs button").forEach((b) => {
-    const n = b.dataset.view === "alle" ? "" : firmen.filter((f) => viewMatch(f, b.dataset.view)).length;
-    $(".count", b).textContent = n || "";
+    const count = $(".count", b);
+    if (!count) return;
+    const n = b.dataset.view === "alle" ? "" : b.dataset.view === "aussortiert" ? firmen.filter((f) => f.aussortiert).length
+      : firmen.filter((f) => viewMatch(f, b.dataset.view)).length;
+    count.textContent = n || "";
   });
 
   if (!loaded) {
@@ -500,10 +605,11 @@ function render() {
   empty.innerHTML = list.length ? "" : emptyState(filter.view);
   $("#rows").innerHTML = list.map((f) => `
     <tr data-id="${f.id}" tabindex="0" class="${f.id === selectedId ? "active" : ""}">
-      <td class="col-star"><button type="button" class="star ${f.merkliste}" data-star="${f.id}" data-stop title="${MERK_TITLE[f.merkliste || ""]}" aria-label="${MERK_TITLE[f.merkliste || ""]}">${f.merkliste ? "★" : "☆"}</button></td>
+      <td class="col-star">${picked ? `<input type="checkbox" class="pick" data-pick="${f.id}" data-stop ${picked.has(f.id) ? "checked" : ""} aria-label="${esc(f.name)} auswählen">` : `<button type="button" class="star ${f.merkliste}" data-star="${f.id}" data-stop title="${MERK_TITLE[f.merkliste || ""]}" aria-label="${MERK_TITLE[f.merkliste || ""]}">${f.merkliste ? "★" : "☆"}</button>`}</td>
       <td class="col-chance">${chanceCell(f)}</td>
       <td><span class="name">${esc(f.name)}</span><span class="sub">${esc([f.branche, f.ort, km(f.distanz_km)].filter(Boolean).join(", "))}</span>
-        ${f.bedarf_stufe ? `<span class="need ${f.bedarf_stufe} mobile-only">${NEED_LABELS[f.bedarf_stufe]}</span>` : ""}
+        ${f.aussortiert ? `<span class="tag mobile-only">${esc(WISSEN.aussortiert[f.aussortiert] || "")}</span>`
+          : f.bedarf_stufe ? `<span class="need ${f.bedarf_stufe} mobile-only">${NEED_LABELS[f.bedarf_stufe]}</span>` : ""}
         ${safeUrl(f.website) ? `<a class="weblink mobile-only" href="${esc(f.website)}" target="_blank" rel="noopener" data-stop>${esc(f.domain)} ↗</a>` : ""}</td>
       <td>${webCell(f)}</td>
       <td class="col-fit">${fitCell(f)}</td>
@@ -517,6 +623,93 @@ $("#empty").addEventListener("click", (e) => {
   if (e.target.closest("[data-reset]")) $("#f-reset").click();
 });
 
+/* ---------- Mehrere auswählen: aussortieren, zurückholen, genau prüfen ---------- */
+
+function renderReasons() {
+  const box = $("#reasons");
+  box.hidden = filter.view !== "aussortiert";
+  if (box.hidden) return;
+  const n = (key) => firmen.filter((f) => f.aussortiert && (!key || f.aussortiert === key)).length;
+  if (filter.grund && !n(filter.grund)) filter.grund = "";
+  box.innerHTML = [["", "Alle"], ...Object.entries(WISSEN.aussortiert)].filter(([k]) => !k || n(k)).map(([k, label]) =>
+    `<label><input type="radio" name="grund" value="${k}" ${filter.grund === k ? "checked" : ""}> ${esc(label)} <span class="n">${n(k)}</span></label>`).join("");
+}
+$("#reasons").addEventListener("change", (e) => update({ grund: e.target.value, view: "aussortiert" }));
+
+function renderBulk() {
+  const bar = $("#bulk");
+  bar.hidden = !picked;
+  $("#btn-select").setAttribute("aria-pressed", String(!!picked));
+  $("#btn-select").textContent = picked ? "Auswahl beenden" : "Auswählen";
+  if (!picked) return;
+  const none = picked.size ? "" : "disabled";
+  const back = filter.view === "aussortiert";
+  const reasons = Object.entries(WISSEN.aussortiert).filter(([k]) => k !== "offen")
+    .map(([k, label]) => `<button type="button" class="ghost small" data-bulk="aussortieren" data-grund="${k}" ${none}>${esc(label)}</button>`).join("");
+  bar.innerHTML = `<strong>${picked.size} ausgewählt</strong>
+    <button type="button" class="link" data-bulk="alle">Alle ${sorted(filtered()).length} in der Liste</button>
+    <span class="bulk-group">${back ? `<button type="button" class="small" data-bulk="zurueckholen" ${none}>Zurückholen</button><span class="muted small-text">Grund ändern:</span>` : '<span class="muted small-text">Aussortieren:</span>'}${reasons}</span>
+    <button type="button" class="small nur-pc" data-bulk="tief" ${none}>Genau prüfen</button>`;
+}
+function stopPicking() { picked = null; }
+$("#btn-select").addEventListener("click", () => { picked = picked ? null : new Set(); render(); });
+$("#bulk").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-bulk]");
+  if (!b) return;
+  const action = b.dataset.bulk;
+  if (action === "alle") {
+    const ids = sorted(filtered()).map((f) => f.id);
+    picked = ids.every((id) => picked.has(id)) ? new Set() : new Set(ids);
+    render();
+    return;
+  }
+  try {
+    const r = await api("/api/sammel", { method: "POST", body: { ids: [...picked], aktion: action, grund: b.dataset.grund || "" } });
+    toast({ aussortieren: `${r.anzahl} aussortiert: ${WISSEN.aussortiert[b.dataset.grund]}`, zurueckholen: `${r.anzahl} zurückgeholt`,
+      tief: r.anzahl ? `${r.anzahl} genaue Prüfungen gestartet, etwa ${Math.max(2, Math.round(r.anzahl * 1.5))} Minuten` : "Keiner davon hat eine eigene Website" }[action]);
+    stopPicking();
+    await loadFirmen();
+    refreshStatus();
+  } catch (err) { toast(err.message); }
+});
+
+/* ---------- Erfolg ---------- */
+
+function erfolgHtml() {
+  const r = erfolgRechnen(firmen, ERGEBNISSE);
+  const s = r.summe;
+  if (!s.betriebe) {
+    return `<h2>Erfolg</h2><p>Noch keine Kontakte eingetragen. Trag bei jedem Betrieb unter „Kontakt“ ein, wie du dich gemeldet hast und was dabei herauskam.
+      Dann siehst du hier, ob Besuch, Brief oder Anruf besser funktioniert und welche Branchen wirklich zusagen.</p>`;
+  }
+  const quote = (x) => (x.betriebe ? `${Math.round(100 * x.positiv / x.betriebe)} %` : "");
+  const table = (title, first, rows, name) => `<h3>${title}</h3><div class="table-scroll"><table class="erfolg-table">
+    <thead><tr><th>${first}</th><th>Betriebe</th><th>Positiv</th><th>Quote</th><th>Kunden</th><th>Umsatz</th></tr></thead>
+    <tbody>${rows.map((x) => `<tr class="${x.betriebe < ERFOLG_AB ? "wenig" : ""}"><td>${esc(name(x.key))}</td><td>${x.betriebe}</td><td>${x.positiv}</td>
+      <td>${quote(x)}</td><td>${x.kunden}</td><td>${x.umsatz ? euro(x.umsatz) : ""}</td></tr>`).join("")}</tbody></table></div>`;
+  const sure = r.wege.filter((w) => w.betriebe >= ERFOLG_AB && w.key !== "unbekannt");
+  const best = [...sure].sort((a, b) => b.positiv / b.betriebe - a.positiv / a.betriebe)[0];
+  const verdict = sure.length >= 2 && best.positiv
+    ? `Am besten läuft bisher: <strong>${esc(WISSEN.wege[best.key] || best.key)}</strong> mit ${quote(best)} positiven Reaktionen.`
+    : `Für eine verlässliche Aussage brauchst du mindestens ${ERFOLG_AB} Betriebe je Weg, und das bei zwei Wegen. Bis dahin sind die Quoten Zufall.`;
+  const facts = [["Kontaktiert", s.betriebe], ["Positiv", s.positiv], ["Angebote", s.angebote], ["Kunden", s.kunden], ["Umsatz", s.umsatz ? euro(s.umsatz) : "0 €"]];
+  return `<h2>Erfolg</h2>
+    <div class="facts five">${facts.map(([k, v]) => `<div class="fact"><span class="k">${k}</span><span class="v">${v}</span></div>`).join("")}</div>
+    <p>${verdict}</p>
+    ${table("Nach Weg", "Weg", r.wege, (k) => (k === "unbekannt" ? "nicht eingetragen" : WISSEN.wege[k] || k))}
+    ${table("Nach Branche", "Branche", r.branchen, (k) => k)}
+    ${r.gruende.length ? `<h3>Warum Betriebe absagen</h3><ul>${r.gruende.map(([k, n]) => `<li>${esc(k)}: ${n}</li>`).join("")}</ul>` : ""}
+    <p class="muted small-text">Jeder Betrieb zählt pro Weg einmal. Der Erfolg gehört dem Weg, über den die erste positive Reaktion kam.
+      Blasse Zeilen haben weniger als ${ERFOLG_AB} Betriebe. Den Auftragswert trägst du beim Kunden unter „Wünsche & Notizen“ ein.</p>`;
+}
+
+$("#rows").addEventListener("change", (e) => {
+  const box = e.target.closest("[data-pick]");
+  if (!box) return;
+  const id = Number(box.dataset.pick);
+  if (box.checked) picked.add(id); else picked.delete(id);
+  renderBulk();
+});
 $("#rows").addEventListener("click", async (e) => {
   const star = e.target.closest("[data-star]");
   if (star) { await toggleMerk(Number(star.dataset.star)); return; }
@@ -612,10 +805,27 @@ function overviewHtml(a) {
 }
 
 // Website-Note je Bereich (Handy, Google, Kunden, Aktualität, Recht, Sicherheit, Barrierefreiheit) und die Befunde dazu
+// Wie verlässlich ist das Ergebnis? Schnell gelesen oder im echten Browser gemessen
+function scanHtml(f) {
+  const a = f.analyse || {};
+  const scan = a.scan || {};
+  if (!f.website || NO_SITE.includes(f.kategorie)) return "";
+  const date = f.geprueft_am ? new Date(f.geprueft_am * 1000).toLocaleDateString("de-DE") : "";
+  if (f.scan_art) return `<div class="scan-note"><p><strong>Genaue Prüfung läuft.</strong> Dauert ein bis drei Minuten. Bis dahin siehst du das bisherige Ergebnis.</p></div>`;
+  const deep = scan.art === "tief";
+  const text = deep
+    ? `<strong>Genau geprüft</strong> am ${date}: im echten Browser wie am Handy geöffnet, ${scan.seiten} Seiten gelesen, ${scan.links || 0} Links geprüft${scan.tempo ? `, Ladezeit ${scan.tempo.messungen}-mal gemessen` : ""}.`
+    : `<strong>Nur schnell geprüft</strong>${date ? ` am ${date}` : ""}. Punkte mit „vermutet“ sind nicht sicher. Vor Brief, Anruf oder Besuch erst genau prüfen.`;
+  return `<div class="scan-note ${deep ? "gut" : ""}"><p>${text}${f.fehler ? `<br><span class="due">${esc(f.fehler)}</span>` : ""}</p>
+    <button type="button" class="${deep ? "ghost " : ""}small nur-pc" data-deep>${deep ? "Nochmal genau prüfen" : "Genau prüfen"}</button></div>`;
+}
+
 function findingsHtml(a) {
   if (!a || !a.befunde || !a.befunde.length) return "";
   const grades = (a.pruefung || {}).noten;
-  const item = (b) => `<li class="${b.stufe}">${esc(b.text)}${b.tipp ? `<span class="tipp">So lösen: ${esc(b.tipp)}</span>` : ""}</li>`;
+  const item = (b) => `<li class="${b.stufe}">${esc(b.text)}${b.unsicher ? ' <span class="tag warn">vermutet</span>' : ""}
+    ${b.beleg?.length ? `<span class="beleg">${b.beleg.map(esc).join("<br>")}</span>` : ""}
+    ${b.tipp && b.stufe !== "gruen" ? `<span class="tipp">So lösen: ${esc(b.tipp)}</span>` : ""}</li>`;
   const byWeight = (x, y) => y.gewicht - x.gewicht;
   if (!grades || !grades.kategorien) return '<h3>Befunde</h3><ul class="findings">' + [...a.befunde].sort(byWeight).map(item).join("") + "</ul>";
   const cats = Object.entries(grades.kategorien).sort((x, y) => x[1].note - y[1].note);
@@ -711,7 +921,44 @@ function lookHtml(f) {
     ${web ? `<a class="button" href="${esc(web)}" target="_blank" rel="noopener">Website ansehen ↗</a>
       <button type="button" class="ghost" id="d-phone" title="Öffnet die Seite in einem schmalen Fenster wie am Handy">Am Handy ansehen</button>` : ""}
     <a class="ghost button" href="kurzcheck.html#id=${f.id}" target="_blank" rel="noopener" title="Zum Ausdrucken für den Besuch oder als Beilage zum Brief">Website-Check drucken</a>
+    ${f.beispiel ? `<button type="button" class="ghost" data-prompt="chat" title="Kopiert einen fertigen Prompt, mit dem Claude eine Beispiel-Website für diesen Betrieb baut">Claude-Prompt kopieren</button>` : ""}
   </div>`;
+}
+
+// Prompt für eine Beispiel-Website. Die Wünsche kommen erst hier dazu, damit sie immer aktuell sind.
+function promptText(f, kind) {
+  const g = f.gespraech || {};
+  const lines = [
+    g.wuensche && `Wünsche: ${g.wuensche}`,
+    g.stil && `Stil und Vorbilder: ${g.stil}`,
+    g.funktionen?.length && `Gewünschte Inhalte: ${g.funktionen.join(", ")}`,
+    g.inhalte?.length && `Beim Betrieb schon vorhanden: ${g.inhalte.join(", ")}`,
+  ].filter(Boolean).map((x) => `- ${x}`);
+  const wishes = lines.length ? `## Wünsche des Betriebs (gehen vor)\n${lines.join("\n")}\n\n` : "";
+  return `${f.beispiel[kind]}\n\n${f.beispiel.kern.replace(`${f.beispiel.marke}\n\n`, () => wishes)}`;
+}
+
+function promptHtml(f) {
+  if (!f.beispiel) return "";
+  return `<h3>Beispiel-Website mit Claude bauen</h3>
+    <p class="muted small-text">Der Prompt ist für genau diesen Betrieb geschrieben: Angaben, Mängel, Ziel der Seite und Farbrichtung. Was du unter „Wünsche &amp; Notizen“ einträgst, kommt automatisch dazu.</p>
+    <div class="look">
+      <button type="button" data-prompt="chat">Für die Claude-App kopieren</button>
+      <button type="button" class="ghost" data-prompt="code">Für Claude Code kopieren</button>
+      <a class="ghost button" href="https://claude.ai/new" target="_blank" rel="noopener">Claude öffnen ↗</a>
+    </div>
+    <details class="prompt-view"><summary>Prompt ansehen</summary><pre class="draft" id="d-prompt"></pre></details>`;
+}
+
+function bindPrompt(f) {
+  $$("[data-prompt]", $("#detail")).forEach((b) => {
+    b.onclick = async () => {
+      try { await navigator.clipboard.writeText(promptText(f, b.dataset.prompt)); toast("Prompt kopiert. Jetzt in Claude einfügen."); }
+      catch { toast("Kopieren ging nicht. Unter „Prompt ansehen“ von Hand markieren."); }
+    };
+  });
+  const view = $(".prompt-view");
+  if (view) view.ontoggle = () => { if (view.open) $("#d-prompt").textContent = promptText(f, "chat"); };
 }
 
 function seasonHtml(f) {
@@ -754,6 +1001,7 @@ function acquisitionHtml(f) {
     ${p.frage ? `<span class="frage">Frage: „${esc(p.frage)}“</span>` : ""}
     ${p.tipp ? `<span>Lösung: ${esc(p.tipp)}</span>` : ""}</li>`).join("");
   return `
+    ${scanHtml(f)}
     ${factsHtml(f)}
     ${lookHtml(f)}
     <div class="route"><strong>EMPFOHLENER WEG</strong><p>${esc(k.ablauf)}</p></div>
@@ -768,6 +1016,8 @@ function acquisitionHtml(f) {
       ${g.rechnung ? `<details open><summary>Rechnet sich das?</summary><p>${esc(g.rechnung)}</p></details>` : ""}
     </div>
 
+    ${promptHtml(f)}
+
     ${seasonHtml(f)}
 
     <div class="copy-row"><h3>Brief zum Ausdrucken</h3><button type="button" class="ghost small" id="copy-letter">Kopieren</button></div>
@@ -777,6 +1027,7 @@ function acquisitionHtml(f) {
 }
 
 function bindAcquisition(f) {
+  bindPrompt(f);
   const phone = $("#d-phone");
   if (phone) phone.onclick = () => window.open(f.website, "scout-handy", "popup,width=400,height=840");
   const copy = $("#copy-letter");
@@ -809,7 +1060,7 @@ function callHtml(f) {
         `<button type="button" class="res ${group}" data-res="${e.key}" aria-pressed="false">${esc(e.label)}</button>`).join("")}
     </div></div>`).join("");
   const calls = (f.anrufe || []).map((c, i) => `
-    <li><span class="call-when">${esc(when(c.zeit))}</span>
+    <li><span class="call-when">${esc(when(c.zeit))}</span><span class="tag">${esc(WISSEN.wege[c.weg || "telefon"] || "Anruf")}</span>
       <span class="call-res ${resultGroup(c.ergebnis)}">${esc(resultLabel(c.ergebnis))}</span>
       ${c.notiz ? `<span class="call-note">${esc(c.notiz)}</span>` : ""}
       ${c.wiedervorlage ? `<span class="muted">wieder melden: ${esc(when(c.wiedervorlage))}</span>` : ""}
@@ -830,10 +1081,12 @@ function callHtml(f) {
       <p class="call-hints">${z.hinweise.map(esc).join(" ")}</p>
     </div>
 
-    <h3>Ergebnis eintragen</h3>
+    <h3>Kontakt eintragen</h3>
+    <div class="ways" role="group" aria-label="Weg">${Object.entries(WISSEN.wege).map(([k, v]) =>
+      `<button type="button" class="ghost small" data-way="${k}" aria-pressed="${k === "telefon"}">${esc(v)}</button>`).join("")}</div>
     <div class="results">${groups}</div>
     <div class="call-form">
-      <label>Notiz zum Anruf <textarea id="call-note" placeholder="Was wurde gesagt? Mit wem gesprochen?"></textarea></label>
+      <label>Notiz zum Kontakt <textarea id="call-note" placeholder="Was wurde gesagt? Mit wem gesprochen?"></textarea></label>
       <div class="again">
         <label>Wieder melden am <input type="datetime-local" id="call-again"></label>
         ${z.naechster_iso ? `<button type="button" class="ghost small" id="call-next">Nächster guter Termin</button>` : ""}
@@ -841,7 +1094,7 @@ function callHtml(f) {
       <button type="button" id="call-save" disabled>Ergebnis wählen</button>
     </div>
     ${talk.mail_erlaubt ? `<p class="ok-line">E-Mail erlaubt seit ${esc(talk.mail_erlaubt)}. Jetzt darf die Mail raus.</p>` : ""}
-    ${calls ? `<h3>Anrufverlauf</h3><ol class="calls">${calls}</ol>` : ""}
+    ${calls ? `<h3>Kontaktverlauf</h3><ol class="calls">${calls}</ol>` : ""}
 
     <div class="copy-row"><h3>Spickzettel</h3><button type="button" class="ghost small" id="copy-guide">Kopieren</button></div>
     <div class="guide">
@@ -863,7 +1116,10 @@ function callHtml(f) {
 
 function bindCall(f) {
   const panel = $("#detail");
-  let choice = "";
+  let choice = "", way = "telefon";
+  $$("[data-way]", panel).forEach((b) => {
+    b.onclick = () => { way = b.dataset.way; $$("[data-way]", panel).forEach((x) => x.setAttribute("aria-pressed", String(x === b))); };
+  });
   $$("[data-res]", panel).forEach((b) => {
     b.onclick = () => {
       choice = b.dataset.res;
@@ -879,7 +1135,7 @@ function bindCall(f) {
   if (next) next.onclick = () => { $("#call-again").value = f.anruf.zeit.naechster_iso; };
   $("#call-save").onclick = async () => {
     try {
-      await api(`/api/firmen/${f.id}/anruf`, { method: "POST", body: { ergebnis: choice, notiz: $("#call-note").value, wiedervorlage: $("#call-again").value } });
+      await api(`/api/firmen/${f.id}/anruf`, { method: "POST", body: { ergebnis: choice, weg: way, notiz: $("#call-note").value, wiedervorlage: $("#call-again").value } });
       toast(`Gespeichert: ${resultLabel(choice)}`);
       await loadFirmen();
       showDetail(f.id, true);
@@ -887,7 +1143,7 @@ function bindCall(f) {
   };
   $$("[data-del-call]", panel).forEach((b) => {
     b.onclick = async () => {
-      if (!confirm("Diesen Anruf aus dem Verlauf löschen?")) return;
+      if (!confirm("Diesen Eintrag aus dem Verlauf löschen?")) return;
       await api(`/api/firmen/${f.id}/anruf/${b.dataset.delCall}`, { method: "DELETE" });
       await loadFirmen();
       showDetail(f.id, true);
@@ -902,7 +1158,10 @@ function bindCall(f) {
   };
 }
 
+let openFirma = null;
 async function saveTalk(id, changes) {
+  // Sofort übernehmen, damit der Claude-Prompt die neuen Wünsche schon enthält
+  if (openFirma?.id === id) openFirma.gespraech = { ...(openFirma.gespraech || {}), ...changes };
   try {
     await api(`/api/firmen/${id}`, { method: "PATCH", body: { gespraech: changes } });
     toast("Gespeichert");
@@ -935,6 +1194,7 @@ function wishesHtml(f) {
     <div class="wish-grid">
       ${input("budget", "Budget", "z. B. bis 2.000 €")}
       ${input("zeitrahmen", "Zeitrahmen", "z. B. bis zur Saison im April")}
+      ${f.status === "kunde" || g.auftragswert ? input("auftragswert", "Auftragswert in €", "für die Erfolgsmessung, z. B. 1.200") : ""}
     </div>
     ${input("naechster_schritt", "Nächster Schritt", "z. B. Entwurf schicken, Termin vor Ort")}
     <label class="inline-check"><input type="checkbox" data-gbool="mail_erlaubt" ${g.mail_erlaubt ? "checked" : ""}>
@@ -971,15 +1231,19 @@ async function showDetail(id, keepScroll = false) {
   const scroll = panel.scrollTop;
   let f;
   try { f = await api(`/api/firmen/${id}`); } catch (err) { toast(err.message); return; }
+  openFirma = f;
   const a = f.analyse;
   const done = f.analyse_status === "fertig";
   const merk = f.merkliste || "";
-  panel.dataset.state = f.analyse_status;
+  panel.dataset.state = detailState(f);
   // Beim Öffnen: wer schon gemerkt ist, will meist anrufen. Beim Neuladen bleibt der Reiter.
   if (!keepScroll || !detailTab) detailTab = (f.anrufe || []).length ? "anruf" : "akquise";
   const tab = detailTab;
   const web = safeUrl(f.website);
-  const shot = f.screenshot ? `<img class="shot" src="/screenshots/${encodeURIComponent(f.screenshot)}?v=${Math.round(f.geaendert)}" alt="Website am Handy">` : "";
+  const shotUrl = (name) => `/screenshots/${encodeURIComponent(name)}?v=${Math.round(f.geprueft_am || f.geaendert)}`;
+  const deepShots = f.screenshot && (a?.scan || {}).art === "tief";
+  const shot = f.screenshot ? `<a href="${shotUrl(f.screenshot)}" target="_blank" rel="noopener"><img class="shot" src="${shotUrl(f.screenshot)}" alt="Website am Handy" loading="lazy"></a>` : "";
+  const wide = deepShots ? `<a href="${shotUrl(f.screenshot.replace(".jpg", "-pc.jpg"))}" target="_blank" rel="noopener"><img class="shot wide" src="${shotUrl(f.screenshot.replace(".jpg", "-pc.jpg"))}" alt="Website am Computer" loading="lazy"></a>` : "";
   const state = { offen: "Analyse wartet …", laeuft: "Wird gerade analysiert …", fehler: "Analyse fehlgeschlagen: " + esc(f.fehler) }[f.analyse_status] || "";
   panel.innerHTML = `
     <div class="d-head">
@@ -993,9 +1257,12 @@ async function showDetail(id, keepScroll = false) {
         <button type="button" class="ghost ${merk === "machen" ? "on-machen" : ""}" data-merk="machen">Will ich machen</button>
         ${nextId(id) ? '<button type="button" class="ghost" id="d-next" title="Nächster Betrieb in der Liste">Nächster ›</button>' : ""}
         <select id="d-status" aria-label="Status">${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${k === f.status ? "selected" : ""}>${v}</option>`).join("")}</select>
+        <select id="d-out" aria-label="Aussortieren" class="${f.aussortiert ? "on" : ""}">
+          <option value="">${f.aussortiert ? "Zurückholen" : "Aussortieren …"}</option>
+          ${Object.entries(WISSEN.aussortiert).filter(([k]) => k !== "offen" || f.aussortiert === "offen").map(([k, v]) => `<option value="${k}" ${k === f.aussortiert ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
       </div>
       <div class="d-tabs" role="tablist" aria-label="Bereiche">
-        ${[["akquise", "Akquise"], ["anruf", "Anruf"], ["analyse", "Analyse"], ["wuensche", "Wünsche & Notizen"]].map(([k, v]) =>
+        ${[["akquise", "Akquise"], ["anruf", "Kontakt"], ["analyse", "Analyse"], ["wuensche", "Wünsche & Notizen"]].map(([k, v]) =>
           `<button type="button" role="tab" data-dtab="${k}" aria-selected="${k === tab}">${v}</button>`).join("")}
       </div>
     </div>
@@ -1004,16 +1271,17 @@ async function showDetail(id, keepScroll = false) {
     <section data-dpanel="anruf" ${tab === "anruf" ? "" : "hidden"}>${callHtml(f)}</section>
     <section data-dpanel="wuensche" ${tab === "wuensche" ? "" : "hidden"}>${wishesHtml(f)}</section>
     <section data-dpanel="analyse" ${tab === "analyse" ? "" : "hidden"}>
+      ${scanHtml(f)}
       ${done ? ratingHtml(f) : ""}
       <h3>Kontakt</h3>
-      <div class="top-grid"><div>${contactHtml(f, a)}</div>${shot}</div>
+      <div class="top-grid"><div>${contactHtml(f, a)}${wide}</div>${shot}</div>
       ${done ? overviewHtml(a) + findingsHtml(a) + priceHtml(a) + textsHtml(f.ki) : ""}
     </section>
     <div class="d-foot">
       <button type="button" id="d-lead" ${done ? "" : "disabled"}>${f.notiz_pfad ? "Notiz im Vault öffnen" : "Lead in Obsidian anlegen"}</button>
       <button type="button" class="ghost" id="d-claude" ${done ? "" : "disabled"}>An Claude übergeben</button>
       <button type="button" class="ghost" id="d-ki" ${done ? "" : "disabled"}>KI-Texte schreiben</button>
-      <button type="button" class="ghost" id="d-re">Neu analysieren</button>
+      ${(a?.scan || {}).art === "tief" ? "" : '<button type="button" class="ghost" id="d-re">Schnell neu prüfen</button>'}
       <button type="button" class="danger-ghost" id="d-del">Löschen</button>
     </div>`;
   openDrawer();
@@ -1037,6 +1305,22 @@ async function showDetail(id, keepScroll = false) {
     toast("Status gespeichert");
     loadFirmen();
   };
+  $("#d-out").onchange = async (e) => {
+    const reason = e.target.value;
+    try {
+      await api(`/api/firmen/${id}`, { method: "PATCH", body: { aussortiert: reason } });
+      toast(reason ? `Aussortiert: ${WISSEN.aussortiert[reason]}` : "Wieder in der Liste");
+      await loadFirmen();
+      showDetail(id, true);
+    } catch (err) { toast(err.message); }
+  };
+  $$("[data-deep]", panel).forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await api(`/api/firmen/${id}/genau-pruefen`, { method: "POST" }); toast("Genaue Prüfung gestartet"); await refreshStatus(); await loadFirmen(); }
+      catch (err) { toast(err.message); b.disabled = false; }
+    };
+  });
   $("#d-notiz").onchange = async (e) => {
     await api(`/api/firmen/${id}`, { method: "PATCH", body: { notiz: e.target.value } });
     toast("Notiz gespeichert");
@@ -1059,7 +1343,7 @@ async function showDetail(id, keepScroll = false) {
     try { await api(`/api/firmen/${id}/ki`, { method: "POST" }); toast("KI-Texte erstellt"); showDetail(id, true); }
     catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "KI-Texte schreiben"; }
   };
-  $("#d-re").onclick = async () => {
+  if ($("#d-re")) $("#d-re").onclick = async () => {
     await api(`/api/firmen/${id}/neu-analysieren`, { method: "POST" });
     toast("Wird neu analysiert");
     loadFirmen();
@@ -1104,9 +1388,10 @@ function priceTable(prices) {
 $("#btn-settings").addEventListener("click", async () => {
   settingsCache = await api("/api/einstellungen");
   const form = $("#settings-form");
-  for (const name of ["vault_path", "google_key", "pagespeed_key", "groq_key", "max_seiten_crawl", "mein_name", "vorstellung", "mein_voller_name", "brief_ort", "kontakt_zeile"]) form.elements[name].value = settingsCache[name] ?? "";
+  for (const name of ["vault_path", "google_key", "pagespeed_key", "groq_key", "max_seiten_crawl", "mein_name", "vorstellung", "mein_voller_name", "brief_ort", "kontakt_zeile", "heim_ort", "auto_pruefung_tage"]) form.elements[name].value = settingsCache[name] ?? "";
   form.elements.pagespeed_aktiv.checked = !!settingsCache.pagespeed_aktiv;
   form.elements.ausschluss_marken.checked = !!settingsCache.ausschluss_marken;
+  form.elements.tief_automatisch.checked = !!settingsCache.tief_automatisch;
   form.elements.branchen.value = (settingsCache.branchen || []).join("\n");
   $("#price-table").innerHTML = priceTable(settingsCache.preise);
   $("#dlg-settings").showModal();
@@ -1136,13 +1421,16 @@ $("#settings-form").addEventListener("submit", async () => {
         mein_voller_name: form.elements.mein_voller_name.value.trim(),
         brief_ort: form.elements.brief_ort.value.trim(),
         kontakt_zeile: form.elements.kontakt_zeile.value.trim(),
+        heim_ort: form.elements.heim_ort.value.trim(),
+        auto_pruefung_tage: Number(form.elements.auto_pruefung_tage.value),
+        tief_automatisch: form.elements.tief_automatisch.checked,
         pagespeed_aktiv: form.elements.pagespeed_aktiv.checked,
         ausschluss_marken: form.elements.ausschluss_marken.checked,
         branchen: form.elements.branchen.value.split("\n").map((x) => x.trim()).filter(Boolean),
         preise: prices,
       },
     });
-    toast("Gespeichert. Alle Preise sind neu berechnet.");
+    toast("Gespeichert");
     loadFirmen();
     refreshStatus();
   } catch (err) { toast(err.message); }
@@ -1166,9 +1454,13 @@ $("#add-form").addEventListener("submit", async () => {
 applyFilterUI();
 render();
 refreshStatus();
-api("/api/wissen").then((r) => { WISSEN = { ...WISSEN, ...r }; }).catch(() => {});
+const knowledge = api("/api/wissen").then((r) => {
+  WISSEN = { ...WISSEN, ...r };
+  $("#search-groups").innerHTML = Object.entries(WISSEN.gruppen).map(([k, v]) => `<label><input type="checkbox" value="${k}"> ${esc(v)}</label>`).join("");
+}).catch(() => {});
 api("/api/marktpreise").then((r) => { MARKT_QUELLEN = r.quellen; }).catch(() => {});
 api("/api/anruf-ergebnisse").then((r) => { ERGEBNISSE = r; }).catch(() => {}).finally(async () => {
+  await knowledge;
   await loadFirmen();
   const linked = /^#firma=(\d+)(?:&tab=(\w+))?/.exec(location.hash);
   if (linked) {
@@ -1182,4 +1474,5 @@ setInterval(refreshStatus, 4000);
 // Erreichbarkeit hängt von der Uhrzeit ab, deshalb jede Minute neu filtern
 setInterval(() => { if (filter.erreich || filter.view === "anrufen") render(); }, 60000);
 // Liste nur auffrischen, wenn gerade etwas analysiert wird, sonst springt sie beim Lesen
-setInterval(() => { if (/in Arbeit/.test($("#status").textContent)) loadFirmen(); }, 8000);
+let wasBusy = false;
+setInterval(() => { if (busy || wasBusy) loadFirmen(); wasBusy = busy; }, 8000);
