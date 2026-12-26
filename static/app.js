@@ -10,7 +10,7 @@ const STATUS_LABELS = {
 const CATEGORY_LABELS = {
   onepager: "One-Pager", klein: "Kleine Website", firmenseite: "Firmenseite", gross: "Große Website",
   shop: "Mit Shop", offline: "Offline", geparkt: "Baustelle/Parkseite",
-  keine_website: "Keine Website", nur_social: "Nur Social Media", fremde_seite: "Nur fremde Seite", gesperrt: "Nicht prüfbar",
+  keine_website: "Keine gefunden", nur_social: "Nur Social Media", fremde_seite: "Nur fremde Seite", gesperrt: "Nicht prüfbar",
 };
 const NO_SITE = ["keine_website", "nur_social", "fremde_seite"];
 const CRITERIA = [
@@ -41,24 +41,32 @@ const WUNSCH_FUNKTIONEN = ["Startseite", "Leistungen", "Speisekarte", "Galerie",
 const INHALTE = ["Logo", "Fotos", "Texte", "Domain", "Hosting"];
 
 const DEFAULT_FILTER = {
-  view: "alle", website: "mit", chance: "alle", text: "", kategorien: [], branche: "", ort: "", km: "",
+  view: "alle", website: "mit", chance: "alle", text: "", kategorien: [], branche: "", ort: "",
   kapital: "0", optimierbar: "0", erreichbar: "0", anruf: "", merk: "", status: "", erreich: "", flags: [], sort: "chance",
-  bedarf: "deutlich", pflege: "", kauf: "", note: "", region: "", grund: "",
+  bedarf: "deutlich", pflege: "", kauf: "", note: "", grund: "", ansicht: "liste",
+  kreis: null, // Umkreis: {lat, lon, km, name, quelle} mit quelle "heim", "r<id>" oder "punkt"
 };
 
 let firmen = [];
+const byId = new Map();   // id -> Betrieb, firmen ist dieselbe Menge als Liste
+let lastNr = 0;           // letzte bekannte Änderung, siehe /api/firmen?seit=
+let shownRows = 0;        // so viele Zeilen zeigt die Liste gerade
+const ROWS = 150;
 let detailTab = "";
 let filter = loadFilter();
 let selectedId = null;
 let settingsCache = null;
 let loaded = false;
 let regionen = [];
+let heim = null; // Zuhause: {lat, lon, name}
 // Auswahl-Modus für mehrere Betriebe: null = aus, sonst die ausgewählten ids
 let picked = null;
 
 function loadFilter() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
+    // Bis Version 3.0 gab es Region und Entfernung getrennt, beides steckt jetzt im Umkreis
+    delete saved.region; delete saved.km;
     return { ...DEFAULT_FILTER, ...saved };
   } catch { return { ...DEFAULT_FILTER }; }
 }
@@ -112,14 +120,23 @@ async function refreshStatus() {
   let s;
   try { s = await api("/api/status"); } catch { $("#status").textContent = "Server nicht erreichbar"; return; }
   const a = s.analyse;
-  const parts = [`${a.fertig || 0} Betriebe analysiert`];
+  const parts = [`${(a.fertig || 0).toLocaleString("de-DE")} Betriebe geprüft`];
   const waiting = (a.offen || 0) + (a.laeuft || 0);
-  if (waiting) parts.push(`${waiting} in Arbeit`);
+  if (waiting) {
+    const hours = s.tempo ? waiting / s.tempo : 0;
+    const left = !hours ? "" : hours < 1 ? `, noch etwa ${Math.max(1, Math.round(hours * 60))} Min.` : `, noch etwa ${Math.round(hours)} Std.`;
+    parts.push(`${waiting.toLocaleString("de-DE")} warten auf die Prüfung${left}`);
+  }
   const deep = s.tief || {};
   if (deep.offen) parts.push(deep.name ? `genau: ${deep.name} (${deep.schritt})${deep.offen > 1 ? `, noch ${deep.offen - 1}` : ""}` : `${deep.offen} genaue Prüfungen warten`);
   busy = Boolean(waiting || deep.offen);
   $("#news-count").textContent = s.meldungen || "";
-  if (JSON.stringify(s.regionen || []) !== JSON.stringify(regionen)) { regionen = s.regionen || []; fillRegions(); if (loaded) render(); }
+  const place = s.heim && s.heim.lat ? { ...s.heim, name: (s.heim_ort || "").replace(/^\d+\s*/, "") || "Zuhause" } : null;
+  if (JSON.stringify([s.regionen || [], place]) !== JSON.stringify([regionen, heim])) {
+    regionen = s.regionen || []; heim = place;
+    fillRegions(); fillCircle();
+    if (loaded) render();
+  }
   if (a.fehler) parts.push(`${a.fehler} Fehler`);
   if (s.pausiert) parts.push("pausiert");
   const ps = s.pagespeed || {};
@@ -128,6 +145,7 @@ async function refreshStatus() {
   if (!s.keys.pagespeed_key) off.push("PageSpeed");
   if (!s.keys.groq_key) off.push("KI-Texte");
   if (!s.keys.google_key) off.push("Google");
+  if (!s.keys.tavily_key) off.push("Websuche");
   if (off.length) parts.push(`aus: ${off.join(", ")}`);
   if (!s.vault_ok) parts.push("Vault fehlt");
   $("#status").textContent = parts.join(" | ");
@@ -135,9 +153,9 @@ async function refreshStatus() {
   $("#btn-pause").dataset.paused = s.pausiert ? "1" : "";
   if (!$("#radius").dataset.touched) setRadius(s.radius_km);
   $("#btn-search").disabled = s.suche.laeuft;
-  let msg = s.suche.meldung || "";
-  if (s.suche.ergebnis && s.suche.ergebnis.google_fehler) msg += " Google: " + s.suche.ergebnis.google_fehler;
+  const msg = s.suche.meldung || "";
   $("#search-msg").textContent = msg;
+  mapSearchState(s.suche.laeuft, msg);
 }
 
 function setRadius(value) {
@@ -170,31 +188,40 @@ $("#search-form").addEventListener("submit", async (e) => {
   } catch (err) { toast(err.message); }
 });
 
-async function startSearch(place) {
+async function startSearch(place, km = Number($("#radius").value), groups = $$("#search-groups input:checked").map((i) => i.value)) {
   $("#places").hidden = true;
   try {
-    await api("/api/suche", { method: "POST", body: { start_ort: place.name, lat: place.lat, lon: place.lon, radius_km: Number($("#radius").value),
-      gruppen: $$("#search-groups input:checked").map((i) => i.value) } });
-    toast(`Suche rund um ${place.name} gestartet`);
+    await api("/api/suche", { method: "POST", body: { land: place.land || "", start_ort: place.name, lat: place.lat, lon: place.lon, radius_km: km, gruppen: groups } });
+    toast(place.land ? `Suche in ganz ${place.land} gestartet` : `Suche rund um ${place.name} gestartet`);
     refreshStatus();
   } catch (err) { toast(err.message); }
 }
 
+// Ganze Bundesländer, bei der Ortssuche und auf der Karte
+function fillLands() {
+  const options = (WISSEN.laender || []).map((l) => `<option>${esc(l)}</option>`).join("");
+  $$("[data-land]").forEach((s) => { s.innerHTML = `<option value="">Ganzes Bundesland …</option>${options}`; });
+}
+$$("[data-land]").forEach((select) => select.addEventListener("change", async () => {
+  const land = select.value;
+  select.value = "";
+  if (!land) return;
+  const again = regionen.some((r) => r.land === land);
+  if (!confirm(`${again ? "Noch einmal ganz" : "Ganz"} ${land} durchsuchen?\n\nDas Finden dauert ein paar Minuten und bringt zehntausende Betriebe. Die Websites prüft der Scout danach im Hintergrund, das dauert viele Stunden bis Tage. Er fängt in deiner Nähe an und macht nach jedem Neustart weiter.`)) return;
+  await startSearch({ land, name: land }, null, select.dataset.land === "karte" ? [] : undefined);
+}));
+
 function fillRegions() {
-  $("#f-region").innerHTML = '<option value="">Alle Regionen</option>' +
-    regionen.map((r) => `<option value="${r.id}">${esc(r.name)}, ${r.radius_km} km</option>`).join("");
-  if (!regionen.some((r) => String(r.id) === filter.region)) filter.region = "";
-  $("#f-region").value = filter.region;
   $("#regions").innerHTML = regionen.length ? `<p class="muted small-text">Schon durchsucht</p>` + regionen.map((r) =>
-    `<span class="region"><button type="button" class="ghost small" data-again="${r.id}" title="Nochmal suchen, neue Betriebe kommen dazu">${esc(r.name)} ${r.radius_km} km</button><button type="button" class="close small-x" data-region-del="${r.id}" aria-label="${esc(r.name)} aus der Liste nehmen" title="Aus der Liste nehmen, die Betriebe bleiben">×</button></span>`).join("") : "";
+    `<span class="region"><button type="button" class="ghost small" data-again="${r.id}" title="Nochmal suchen, neue Betriebe kommen dazu">${esc(r.land ? `Ganz ${r.name}` : `${r.name} ${r.radius_km} km`)}</button><button type="button" class="close small-x" data-region-del="${r.id}" aria-label="${esc(r.name)} aus der Liste nehmen" title="Aus der Liste nehmen, die Betriebe bleiben">×</button></span>`).join("") : "";
 }
 $("#regions").addEventListener("click", async (e) => {
   const again = e.target.closest("[data-again]"), del = e.target.closest("[data-region-del]");
   try {
     if (again) {
       const r = regionen.find((x) => x.id === Number(again.dataset.again));
-      setRadius(r.radius_km);
-      await startSearch(r);
+      if (!r.land) setRadius(r.radius_km);
+      await startSearch(r, r.radius_km);
     }
     if (del) { await api(`/api/regionen/${del.dataset.regionDel}`, { method: "DELETE" }); refreshStatus(); }
   } catch (err) { toast(err.message); }
@@ -236,13 +263,46 @@ $("#btn-pause").addEventListener("click", async () => {
 
 const detailState = (f) => `${f.analyse_status}|${f.scan_art || ""}|${f.geprueft_am || ""}`;
 
-async function loadFirmen() {
-  try { firmen = await api("/api/firmen"); } catch { return; }
+// Der Server lässt leere Angaben weg, damit auch ein ganzes Bundesland schnell lädt
+const EMPTY = { merkliste: "", aussortiert: "", scan_art: "", anruf_ergebnis: "", wiedervorlage: "", website: "", telefon: "", email: "", branche: "", ort: "",
+  domain: "", kategorie: "", bedarf_stufe: "", pflege_stufe: "", kauf_stufe: "", kontakte: [], anrufe_anzahl: 0, auftragswert: "", hat_website: false,
+  lat: null, lon: null, distanz_km: null, chance: null, note: null };
+const profileWindows = {};
+function hydrate(f) {
+  const full = { ...EMPTY, ...f };
+  if (!full.fenster_tage) {
+    const key = full.zeitprofil || "allgemein";
+    // Ohne Öffnungszeiten gelten die Zeiten der Branche an allen Werktagen. Ein Objekt je Branche reicht für alle
+    full.fenster_tage = profileWindows[key] ||= Object.fromEntries([0, 1, 2, 3, 4].map((d) => [d, (WISSEN.zeitprofile || {})[key] || []]));
+  }
+  return full;
+}
+
+let loading = null;
+function loadFirmen() {
+  loading ??= fetchChanges().finally(() => { loading = null; });
+  return loading;
+}
+async function fetchChanges() {
+  let changed = !loaded, r;
+  for (;;) {
+    try { r = await api(`/api/firmen?seit=${lastNr}`); } catch { return; }
+    r.weg.forEach((id) => { changed = byId.delete(id) || changed; });
+    r.firmen.forEach((f) => byId.set(f.id, hydrate(f)));
+    changed = changed || r.firmen.length > 0;
+    lastNr = r.nr;
+    if (!r.mehr) break;
+    $("#count").textContent = `Lade … ${byId.size} Betriebe`;
+  }
+  // Nach einer großen Suche entstehen die Einträge nach und nach
+  if (r.rest) setTimeout(loadFirmen, 1500);
+  if (!changed) return;
+  firmen = [...byId.values()];
   loaded = true;
   fillOptions();
   render();
   if (selectedId) {
-    const current = firmen.find((f) => f.id === selectedId);
+    const current = byId.get(selectedId);
     // Nicht neu aufbauen, während jemand tippt, sonst ist der Text weg
     const typing = $("#detail").contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
     if (current && !typing && $("#detail").dataset.state !== detailState(current)) showDetail(selectedId, true);
@@ -366,12 +426,37 @@ function distance(lat1, lon1, lat2, lon2) {
   return 12742 * Math.asin(Math.sqrt(a));
 }
 
-function filtered(view = filter.view) {
-  const region = regionen.find((r) => String(r.id) === filter.region);
+// Liegt der Betrieb im Bundesland? Einmal gerechnet und gemerkt, sonst ruckelt jeder Filterklick
+const areaMemo = new Map();
+function inArea(area, f) {
+  const key = `${area.land}|${f.id}`;
+  let hit = areaMemo.get(key);
+  if (hit === undefined) {
+    hit = false;
+    for (const ring of area.grenze || []) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [x1, y1] = ring[i], [x2, y2] = ring[j];
+        if ((y1 > f.lat) !== (y2 > f.lat) && f.lon < (x2 - x1) * (f.lat - y1) / (y2 - y1) + x1) hit = !hit;
+      }
+    }
+    areaMemo.set(key, hit);
+  }
+  return hit;
+}
+
+// Ohne Koordinaten (selbst eingetragen) bleibt ein Betrieb in den eigenen Listen sichtbar, sonst geht er verloren
+function inCircle(f, view = filter.view) {
+  const c = filter.kreis;
+  if (!c) return true;
+  if (!f.lat) return view !== "alle";
+  const area = c.land && regionen.find((r) => r.land === c.land);
+  return area ? inArea(area, f) : distance(c.lat, c.lon, f.lat, f.lon) <= c.km;
+}
+
+function filtered(view = filter.view, circle = true) {
   const text = filter.text.trim().toLowerCase();
-  const maxKm = filter.km === "" ? Infinity : Number(filter.km);
-  // In den eigenen Listen (Merkliste, Kontakt …) zählt nur die Ansicht, nicht die übrigen Filter
-  if (view !== "alle") return firmen.filter((f) => viewMatch(f, view) && (!text || matchText(f, text)));
+  // In den eigenen Listen (Merkliste, Kontakt …) zählen nur Ansicht, Suche und Umkreis, nicht die übrigen Filter
+  if (view !== "alle") return firmen.filter((f) => viewMatch(f, view) && (!text || matchText(f, text)) && (!circle || inCircle(f, view)));
   return firmen.filter((f) => {
     if (!viewMatch(f, view) || !websiteMatch(f)) return false;
     if (filter.chance === "gut" && f.stufe !== "gut") return false;
@@ -380,10 +465,7 @@ function filtered(view = filter.view) {
     if (filter.kategorien.length && !filter.kategorien.includes(f.kategorie)) return false;
     if (filter.branche && f.branche !== filter.branche) return false;
     if (filter.ort && f.ort !== filter.ort) return false;
-    if (region) {
-      const away = f.lat ? distance(region.lat, region.lon, f.lat, f.lon) : Infinity;
-      if (away > Math.min(region.radius_km, maxKm)) return false;
-    } else if (maxKm !== Infinity && (f.distanz_km == null || f.distanz_km > maxKm)) return false;
+    if (circle && !inCircle(f, view)) return false;
     if ((f.kapital ?? 0) < Number(filter.kapital)) return false;
     if ((f.optimierbar ?? 0) < Number(filter.optimierbar)) return false;
     if ((f.erreichbar ?? 0) < Number(filter.erreichbar)) return false;
@@ -409,14 +491,12 @@ function matchText(f, text) {
 const FILTER_SELECTS = ["kapital", "optimierbar", "erreichbar", "anruf", "merk", "status", "erreich", "bedarf", "pflege", "kauf", "note"];
 
 function applyFilterUI() {
-  $$(".segmented").forEach((seg) => {
+  $$(".segmented[data-filter]").forEach((seg) => {
     const key = seg.dataset.filter;
     $$("button", seg).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.value === filter[key])));
   });
   $("#f-text").value = filter.text;
-  $("#f-km").value = filter.km;
-  $("#f-region").value = filter.region;
-  $("#km-label").textContent = filter.region ? "Umkreis um die Ortsmitte in km" : "Max. Entfernung von dir in km";
+  fillCircle();
   FILTER_SELECTS.forEach((k) => { $(`#f-${k}`).value = filter[k]; });
   $$(".filters .chips input").forEach((i) => { i.checked = filter.flags.includes(i.dataset.flag); });
   $("#sort").value = filter.sort;
@@ -426,7 +506,7 @@ function applyFilterUI() {
 
 function update(changes) {
   // Wer in der Merkliste einen Filter ändert, will wieder die gefilterte Gesamtliste sehen
-  if (!("view" in changes) && !("sort" in changes) && !("text" in changes)) changes.view = "alle";
+  if (!("view" in changes) && Object.keys(changes).some((k) => !["sort", "text", "kreis", "ansicht"].includes(k))) changes.view = "alle";
   Object.assign(filter, changes);
   saveFilter();
   applyFilterUI();
@@ -434,20 +514,18 @@ function update(changes) {
   render();
 }
 
-$$(".segmented").forEach((seg) => seg.addEventListener("click", (e) => {
+$$(".segmented[data-filter]").forEach((seg) => seg.addEventListener("click", (e) => {
   const button = e.target.closest("button[data-value]");
   if (button) update({ [seg.dataset.filter]: button.dataset.value, view: "alle" });
 }));
 $("#f-text").addEventListener("input", (e) => update({ text: e.target.value }));
-$("#f-km").addEventListener("input", (e) => update({ km: e.target.value }));
-$("#f-region").addEventListener("change", (e) => update({ region: e.target.value }));
 $("#f-branche").addEventListener("change", (e) => update({ branche: e.target.value }));
 $("#f-ort").addEventListener("change", (e) => update({ ort: e.target.value }));
 FILTER_SELECTS.forEach((k) => $(`#f-${k}`).addEventListener("change", (e) => update({ [k]: e.target.value })));
 $("#f-kategorien").addEventListener("change", () => update({ kategorien: $$("#f-kategorien input:checked").map((i) => i.value) }));
 $$(".filters .chips input").forEach((i) => i.addEventListener("change", () => update({ flags: $$(".filters .chips input:checked").map((x) => x.dataset.flag) })));
 $("#sort").addEventListener("change", (e) => update({ sort: e.target.value }));
-$("#f-reset").addEventListener("click", () => { filter = { ...DEFAULT_FILTER }; saveFilter(); applyFilterUI(); fillOptions(); render(); });
+$("#f-reset").addEventListener("click", () => { filter = { ...DEFAULT_FILTER, ansicht: filter.ansicht }; saveFilter(); applyFilterUI(); fillOptions(); render(); });
 // Ein Klick stellt alles fürs Telefonieren ein: ausgewählte Betriebe mit Nummer, noch offen, jetzt gut erreichbar
 $("#btn-call-now").addEventListener("click", () => {
   update({ view: "alle", website: "alle", chance: "alle", merk: "auswahl", status: "", anruf: "offen", erreich: "jetzt", bedarf: "", kauf: "", note: "",
@@ -511,9 +589,16 @@ function fitCell(f) {
     <span class="sub">${esc(CARE_LABELS[f.pflege_stufe] || "")}${note}</span>${kauf}</div>`;
 }
 
+// "Keine Website" nur sagen, wenn David selbst nachgesehen hat
+function noSiteText(f) {
+  if (f.website_quelle === "keine") return "Keine Website";
+  if (f.analyse_status !== "fertig") return "wird gesucht";
+  return CATEGORY_LABELS[f.kategorie] || "Keine gefunden";
+}
+
 function webCell(f) {
   const url = safeUrl(f.website);
-  if (!url) return `<span class="noweb">${esc(CATEGORY_LABELS[f.kategorie] || "keine")}</span>`;
+  if (!url) return `<span class="noweb">${esc(noSiteText(f))}</span>${f.website_quelle !== "keine" && f.gesucht ? '<span class="sub">im Netz gesucht</span>' : ""}`;
   const label = f.kategorie === "nur_social" || f.kategorie === "fremde_seite" ? CATEGORY_LABELS[f.kategorie] : f.domain;
   return `<a class="weblink" href="${esc(url)}" target="_blank" rel="noopener" data-stop title="${esc(url)}">${esc(label)}<span class="arrow" aria-hidden="true">↗</span></a>
     <span class="sub">${esc([CATEGORY_LABELS[f.kategorie], f.cms].filter(Boolean).join(", "))}</span>`;
@@ -570,23 +655,31 @@ function emptyState(view) {
     aussortiert: ["Nichts aussortiert", "Oben auf „Auswählen“ klicken, Betriebe anhaken und einen Grund wählen."],
   };
   if (!loaded) return "";
+  if (filter.kreis && filtered(view, false).length) {
+    return `<strong>Niemand in diesem Umkreis</strong>${esc(circleText())} passt kein Betrieb.<br><button type="button" class="ghost" data-kreis-weg>Umkreis aufheben</button>`;
+  }
   if (!firmen.length) return '<strong>Noch keine Betriebe</strong>Oben auf „Region suchen“ klicken und einen Ort eingeben.';
   const [title, body] = texts[view] || ["Keine Treffer", "Mit diesen Filtern passt kein Betrieb."];
   const reset = view === "alle" ? '<br><button type="button" class="ghost" data-reset>Filter zurücksetzen</button>' : "";
   return `<strong>${title}</strong>${body}${reset}`;
 }
 
+let renderedFor = "";
 function render() {
   const success = filter.view === "erfolg";
   $("#erfolg").hidden = !success;
-  $(".table-wrap").hidden = success;
+  const onMap = !success && filter.ansicht === "karte";
+  $("#more-rows").hidden = true;
+  $("#karte").hidden = !onMap;
+  $(".table-wrap").hidden = success || onMap;
+  $(".sort").hidden = onMap;
   $(".list-head").hidden = success;
   if (success) $("#erfolg").innerHTML = loaded ? erfolgHtml() : "";
   renderReasons();
   renderBulk();
   const list = sorted(filtered());
   const total = filter.view === "alle" ? firmen.filter((f) => websiteMatch(f) && viewMatch(f, "alle")).length : list.length;
-  $("#count").textContent = filter.view === "alle" ? `${list.length} von ${total} Betrieben` : `${list.length} Betriebe`;
+  $("#count").textContent = filter.view === "alle" && !onMap ? `${list.length.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")} Betrieben` : `${list.length.toLocaleString("de-DE")} Betriebe`;
   $$("#tabs button").forEach((b) => {
     const count = $(".count", b);
     if (!count) return;
@@ -595,6 +688,7 @@ function render() {
     count.textContent = n || "";
   });
 
+  if (onMap) { renderMap(list); return; }
   if (!loaded) {
     $("#rows").innerHTML = Array.from({ length: 8 }, () =>
       '<tr class="skeleton"><td></td><td><span style="width:3rem"></span></td><td><span style="width:70%"></span></td><td><span style="width:60%"></span></td><td class="col-fit"><span></span></td><td class="col-tags"><span></span></td><td class="col-price"><span></span></td><td class="col-status"><span></span></td></tr>').join("");
@@ -603,7 +697,13 @@ function render() {
   const empty = $("#empty");
   empty.hidden = list.length > 0;
   empty.innerHTML = list.length ? "" : emptyState(filter.view);
-  $("#rows").innerHTML = list.map((f) => `
+  // Nur die ersten Zeilen bauen, der Rest kommt beim Weiterblättern. Zehntausende Zeilen hält kein Browser flüssig
+  const listKey = JSON.stringify({ ...filter, ansicht: "" });
+  if (listKey !== renderedFor) { renderedFor = listKey; shownRows = ROWS; }
+  const more = $("#more-rows");
+  more.hidden = list.length <= shownRows;
+  more.textContent = `${shownRows.toLocaleString("de-DE")} von ${list.length.toLocaleString("de-DE")} gezeigt, weitere laden`;
+  $("#rows").innerHTML = list.slice(0, shownRows).map((f) => `
     <tr data-id="${f.id}" tabindex="0" class="${f.id === selectedId ? "active" : ""}">
       <td class="col-star">${picked ? `<input type="checkbox" class="pick" data-pick="${f.id}" data-stop ${picked.has(f.id) ? "checked" : ""} aria-label="${esc(f.name)} auswählen">` : `<button type="button" class="star ${f.merkliste}" data-star="${f.id}" data-stop title="${MERK_TITLE[f.merkliste || ""]}" aria-label="${MERK_TITLE[f.merkliste || ""]}">${f.merkliste ? "★" : "☆"}</button>`}</td>
       <td class="col-chance">${chanceCell(f)}</td>
@@ -619,8 +719,10 @@ function render() {
     </tr>`).join("");
 }
 
+$("#more-rows").addEventListener("click", () => { shownRows += ROWS; render(); });
 $("#empty").addEventListener("click", (e) => {
   if (e.target.closest("[data-reset]")) $("#f-reset").click();
+  if (e.target.closest("[data-kreis-weg]")) update({ kreis: null });
 });
 
 /* ---------- Mehrere auswählen: aussortieren, zurückholen, genau prüfen ---------- */
@@ -724,13 +826,13 @@ $("#rows").addEventListener("keydown", (e) => {
 
 async function setMerk(id, value) {
   await api(`/api/firmen/${id}`, { method: "PATCH", body: { merkliste: value } });
-  const f = firmen.find((x) => x.id === id);
+  const f = byId.get(id);
   if (f) f.merkliste = value;
   render();
   toast({ "": "Von der Merkliste entfernt", gut: "Auf die Merkliste gesetzt", machen: "Unter „Will ich machen“ gespeichert" }[value]);
 }
 async function toggleMerk(id) {
-  const f = firmen.find((x) => x.id === id);
+  const f = byId.get(id);
   try { await setMerk(id, MERK_NEXT[f?.merkliste || ""]); } catch (err) { toast(err.message); }
   if (selectedId === id) showDetail(id, true);
 }
@@ -921,12 +1023,12 @@ function lookHtml(f) {
     ${web ? `<a class="button" href="${esc(web)}" target="_blank" rel="noopener">Website ansehen ↗</a>
       <button type="button" class="ghost" id="d-phone" title="Öffnet die Seite in einem schmalen Fenster wie am Handy">Am Handy ansehen</button>` : ""}
     <a class="ghost button" href="kurzcheck.html#id=${f.id}" target="_blank" rel="noopener" title="Zum Ausdrucken für den Besuch oder als Beilage zum Brief">Website-Check drucken</a>
-    ${f.beispiel ? `<button type="button" class="ghost" data-prompt="chat" title="Kopiert einen fertigen Prompt, mit dem Claude eine Beispiel-Website für diesen Betrieb baut">Claude-Prompt kopieren</button>` : ""}
+    ${f.beispiel ? `<button type="button" class="ghost" data-prompt title="Kopiert einen fertigen Prompt, mit dem Claude Code eine Beispiel-Website auf deinem PC baut">Claude-Prompt kopieren</button>` : ""}
   </div>`;
 }
 
 // Prompt für eine Beispiel-Website. Die Wünsche kommen erst hier dazu, damit sie immer aktuell sind.
-function promptText(f, kind) {
+function promptText(f) {
   const g = f.gespraech || {};
   const lines = [
     g.wuensche && `Wünsche: ${g.wuensche}`,
@@ -935,30 +1037,28 @@ function promptText(f, kind) {
     g.inhalte?.length && `Beim Betrieb schon vorhanden: ${g.inhalte.join(", ")}`,
   ].filter(Boolean).map((x) => `- ${x}`);
   const wishes = lines.length ? `## Wünsche des Betriebs (gehen vor)\n${lines.join("\n")}\n\n` : "";
-  return `${f.beispiel[kind]}\n\n${f.beispiel.kern.replace(`${f.beispiel.marke}\n\n`, () => wishes)}`;
+  return `${f.beispiel.auftrag}\n\n${f.beispiel.kern.replace(`${f.beispiel.marke}\n\n`, () => wishes)}`;
 }
 
 function promptHtml(f) {
   if (!f.beispiel) return "";
   return `<h3>Beispiel-Website mit Claude bauen</h3>
     <p class="muted small-text">Der Prompt ist für genau diesen Betrieb geschrieben: Angaben, Mängel, Ziel der Seite und Farbrichtung. Was du unter „Wünsche &amp; Notizen“ einträgst, kommt automatisch dazu.</p>
-    <div class="look">
-      <button type="button" data-prompt="chat">Für die Claude-App kopieren</button>
-      <button type="button" class="ghost" data-prompt="code">Für Claude Code kopieren</button>
-      <a class="ghost button" href="https://claude.ai/new" target="_blank" rel="noopener">Claude öffnen ↗</a>
-    </div>
+    <p class="small-text">So geht es: In der Claude-App auf dem PC den Reiter <strong>Code</strong> öffnen, den Ordner <strong>Obsidian DMS</strong> wählen und den Prompt einfügen.
+      Claude legt einen eigenen Projektordner an und startet die Website unter localhost. Danach kannst du im selben Chat weiter daran arbeiten.</p>
+    <div class="look"><button type="button" data-prompt>Claude-Prompt kopieren</button></div>
     <details class="prompt-view"><summary>Prompt ansehen</summary><pre class="draft" id="d-prompt"></pre></details>`;
 }
 
 function bindPrompt(f) {
   $$("[data-prompt]", $("#detail")).forEach((b) => {
     b.onclick = async () => {
-      try { await navigator.clipboard.writeText(promptText(f, b.dataset.prompt)); toast("Prompt kopiert. Jetzt in Claude einfügen."); }
+      try { await navigator.clipboard.writeText(promptText(f)); toast("Prompt kopiert. Jetzt in Claude im Reiter Code einfügen."); }
       catch { toast("Kopieren ging nicht. Unter „Prompt ansehen“ von Hand markieren."); }
     };
   });
   const view = $(".prompt-view");
-  if (view) view.ontoggle = () => { if (view.open) $("#d-prompt").textContent = promptText(f, "chat"); };
+  if (view) view.ontoggle = () => { if (view.open) $("#d-prompt").textContent = promptText(f); };
 }
 
 function seasonHtml(f) {
@@ -1001,6 +1101,7 @@ function acquisitionHtml(f) {
     ${p.frage ? `<span class="frage">Frage: „${esc(p.frage)}“</span>` : ""}
     ${p.tipp ? `<span>Lösung: ${esc(p.tipp)}</span>` : ""}</li>`).join("");
   return `
+    ${safeUrl(f.website) && f.website_quelle !== "gefunden" ? "" : siteHtml(f)}
     ${scanHtml(f)}
     ${factsHtml(f)}
     ${lookHtml(f)}
@@ -1225,6 +1326,49 @@ function nextId(id) {
   return i >= 0 && i + 1 < ids.length ? ids[i + 1] : null;
 }
 
+/* ---------- Welche Website gehört dazu? ---------- */
+
+const googleUrl = (f) => `https://www.google.com/search?q=${encodeURIComponent([f.name, f.ort].filter(Boolean).join(" "))}`;
+
+function siteHtml(f) {
+  const s = f.website_suche || {};
+  const web = safeUrl(f.website);
+  let text;
+  if (f.website_quelle === "keine") text = "<strong>Keine Website.</strong> Das hast du selbst nachgesehen.";
+  else if (f.website_quelle === "eigene") text = "<strong>Adresse von dir eingetragen.</strong>";
+  else if (f.website_quelle === "gefunden") text = `<strong>Der Scout hat die Website im Netz gefunden${s.sicher ? "" : ", aber nicht ganz sicher"}.</strong> Beleg: ${esc(s.beleg)}.${s.vorher ? ` Vorher stand hier ${esc(s.vorher)}.` : ""}`;
+  else if (web) text = "Adresse aus einem Firmenverzeichnis.";
+  else if (s.wege) text = `<strong>Keine Website gefunden.</strong> Nachgesehen: ${esc(s.wege.join(", "))}${s.adressen ? ` (${s.adressen} ausprobiert)` : ""}. Eine Garantie ist das nicht, wirf vor dem ersten Kontakt kurz einen Blick auf Google.`;
+  else text = "Die Suche nach einer Website läuft noch.";
+  return `<div class="site-box"><p>${text}</p>
+    <div class="look"><a class="ghost button" href="${esc(googleUrl(f))}" target="_blank" rel="noopener">Bei Google nachsehen ↗</a>
+      ${web || f.website_quelle === "keine" ? "" : '<button type="button" class="ghost nur-pc" data-site-none>Stimmt, hat keine</button>'}</div>
+    <form class="site-form nur-pc" data-site-form><label>${web ? "Falsche Adresse? Richtige eintragen" : "Website gefunden? Hier eintragen"}
+      <input name="website" inputmode="url" autocomplete="off" placeholder="zum Beispiel hof-muster.de" value="${esc(web ? f.website : "")}"></label>
+      <button type="submit" class="ghost">Speichern</button></form></div>`;
+}
+
+function bindSite(f) {
+  const save = async (website, text) => {
+    try {
+      await api(`/api/firmen/${f.id}`, { method: "PATCH", body: { website } });
+      toast(text);
+      await loadFirmen();
+      showDetail(f.id, true);
+      refreshStatus();
+    } catch (err) { toast(err.message); }
+  };
+  $$("[data-site-none]", $("#detail")).forEach((b) => { b.onclick = () => save("", "Gespeichert: hat keine Website"); });
+  $$("[data-site-form]", $("#detail")).forEach((form) => {
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const value = form.elements.website.value.trim();
+      if (!value) { toast("Gib eine Adresse ein oder wähle „Stimmt, hat keine“."); return; }
+      save(value, "Gespeichert, die Website wird jetzt geprüft");
+    };
+  });
+}
+
 async function showDetail(id, keepScroll = false) {
   selectedId = id;
   const panel = $("#detail");
@@ -1271,6 +1415,7 @@ async function showDetail(id, keepScroll = false) {
     <section data-dpanel="anruf" ${tab === "anruf" ? "" : "hidden"}>${callHtml(f)}</section>
     <section data-dpanel="wuensche" ${tab === "wuensche" ? "" : "hidden"}>${wishesHtml(f)}</section>
     <section data-dpanel="analyse" ${tab === "analyse" ? "" : "hidden"}>
+      ${siteHtml(f)}
       ${scanHtml(f)}
       ${done ? ratingHtml(f) : ""}
       <h3>Kontakt</h3>
@@ -1332,6 +1477,7 @@ async function showDetail(id, keepScroll = false) {
       $$("[data-dpanel]", panel).forEach((p) => { p.hidden = p.dataset.dpanel !== detailTab; });
     };
   });
+  bindSite(f);
   bindAcquisition(f);
   bindCall(f);
   bindWishes(f);
@@ -1388,7 +1534,7 @@ function priceTable(prices) {
 $("#btn-settings").addEventListener("click", async () => {
   settingsCache = await api("/api/einstellungen");
   const form = $("#settings-form");
-  for (const name of ["vault_path", "google_key", "pagespeed_key", "groq_key", "max_seiten_crawl", "mein_name", "vorstellung", "mein_voller_name", "brief_ort", "kontakt_zeile", "heim_ort", "auto_pruefung_tage"]) form.elements[name].value = settingsCache[name] ?? "";
+  for (const name of ["vault_path", "tavily_key", "google_key", "pagespeed_key", "groq_key", "max_seiten_crawl", "mein_name", "vorstellung", "mein_voller_name", "brief_ort", "kontakt_zeile", "heim_ort", "auto_pruefung_tage"]) form.elements[name].value = settingsCache[name] ?? "";
   form.elements.pagespeed_aktiv.checked = !!settingsCache.pagespeed_aktiv;
   form.elements.ausschluss_marken.checked = !!settingsCache.ausschluss_marken;
   form.elements.tief_automatisch.checked = !!settingsCache.tief_automatisch;
@@ -1412,6 +1558,7 @@ $("#settings-form").addEventListener("submit", async () => {
       method: "POST",
       body: {
         vault_path: form.elements.vault_path.value.trim(),
+        tavily_key: form.elements.tavily_key.value.trim(),
         google_key: form.elements.google_key.value.trim(),
         pagespeed_key: form.elements.pagespeed_key.value.trim(),
         groq_key: form.elements.groq_key.value.trim(),
@@ -1451,28 +1598,33 @@ $("#add-form").addEventListener("submit", async () => {
 
 /* ---------- Start ---------- */
 
-applyFilterUI();
-render();
-refreshStatus();
-const knowledge = api("/api/wissen").then((r) => {
-  WISSEN = { ...WISSEN, ...r };
-  $("#search-groups").innerHTML = Object.entries(WISSEN.gruppen).map(([k, v]) => `<label><input type="checkbox" value="${k}"> ${esc(v)}</label>`).join("");
-}).catch(() => {});
-api("/api/marktpreise").then((r) => { MARKT_QUELLEN = r.quellen; }).catch(() => {});
-api("/api/anruf-ergebnisse").then((r) => { ERGEBNISSE = r; }).catch(() => {}).finally(async () => {
-  await knowledge;
-  await loadFirmen();
-  const linked = /^#firma=(\d+)(?:&tab=(\w+))?/.exec(location.hash);
-  if (linked) {
-    await showDetail(Number(linked[1]));
-    if (linked[2]) $(`[data-dtab="${linked[2]}"]`)?.click();
-  }
-  // Lesezeichen http://127.0.0.1:8820/#jetzt-anrufen startet direkt mit dem Telefonieren
-  else if (location.hash === "#jetzt-anrufen") $("#btn-call-now").click();
+// Erst wenn auch karte.js da ist, das braucht die Funktionen von hier und umgekehrt
+document.addEventListener("DOMContentLoaded", () => {
+  if (!$("#tabs")) return; // online ohne gültigen Link steht hier nur ein Hinweis
+  applyFilterUI();
+  render();
+  refreshStatus();
+  const knowledge = api("/api/wissen").then((r) => {
+    WISSEN = { ...WISSEN, ...r };
+    $("#search-groups").innerHTML = Object.entries(WISSEN.gruppen).map(([k, v]) => `<label><input type="checkbox" value="${k}"> ${esc(v)}</label>`).join("");
+    fillLands();
+  }).catch(() => {});
+  api("/api/marktpreise").then((r) => { MARKT_QUELLEN = r.quellen; }).catch(() => {});
+  api("/api/anruf-ergebnisse").then((r) => { ERGEBNISSE = r; }).catch(() => {}).finally(async () => {
+    await knowledge;
+    await loadFirmen();
+    const linked = /^#firma=(\d+)(?:&tab=(\w+))?/.exec(location.hash);
+    if (linked) {
+      await showDetail(Number(linked[1]));
+      if (linked[2]) $(`[data-dtab="${linked[2]}"]`)?.click();
+    }
+    // Lesezeichen http://127.0.0.1:8820/#jetzt-anrufen startet direkt mit dem Telefonieren
+    else if (location.hash === "#jetzt-anrufen") $("#btn-call-now").click();
+  });
+  setInterval(refreshStatus, 4000);
+  // Erreichbarkeit hängt von der Uhrzeit ab, deshalb jede Minute neu filtern
+  setInterval(() => { if (filter.erreich || filter.view === "anrufen") render(); }, 60000);
+  // Liste nur auffrischen, wenn gerade etwas analysiert wird, sonst springt sie beim Lesen
+  let wasBusy = false;
+  setInterval(() => { if (busy || wasBusy) loadFirmen(); wasBusy = busy; }, 8000);
 });
-setInterval(refreshStatus, 4000);
-// Erreichbarkeit hängt von der Uhrzeit ab, deshalb jede Minute neu filtern
-setInterval(() => { if (filter.erreich || filter.view === "anrufen") render(); }, 60000);
-// Liste nur auffrischen, wenn gerade etwas analysiert wird, sonst springt sie beim Lesen
-let wasBusy = false;
-setInterval(() => { if (busy || wasBusy) loadFirmen(); wasBusy = busy; }, 8000);

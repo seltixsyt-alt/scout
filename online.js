@@ -103,12 +103,40 @@
   const loadRead = () => { try { return new Set(JSON.parse(localStorage.getItem(READ) || "[]")); } catch (e) { return new Set(); } };
   const news = (data) => { const read = loadRead(); return (data.meldungen || []).map((x) => ({ ...x, gelesen: x.gelesen || read.has(x.id) ? 1 : 0 })); };
 
-  async function handle(path, method, body, data) {
+  // Orte ohne Internet-Dienst: die Mitte aller Betriebe eines Ortes, dazu Zuhause und die Regionen
+  const plain = (s) => (s || "").toLowerCase().replace(/^\d+\s*/, "").trim();
+  function towns(data) {
+    const out = {};
+    data.firmen.forEach((f) => {
+      if (!f.lat || !f.ort) return;
+      const t = out[plain(f.ort)] || (out[plain(f.ort)] = { name: f.ort, lat: 0, lon: 0, n: 0, plz: "" });
+      t.lat += f.lat; t.lon += f.lon; t.n += 1;
+      t.plz = t.plz || (/\b\d{5}\b/.exec(f.adresse || "") || [""])[0];
+    });
+    const list = Object.values(out).map((t) => ({ name: t.name, plz: t.plz, zusatz: "", lat: t.lat / t.n, lon: t.lon / t.n }));
+    return [...list, ...(data.status.regionen || []).filter((r) => !out[plain(r.name)]).map((r) => ({ name: r.name, plz: "", zusatz: "", lat: r.lat, lon: r.lon }))];
+  }
+  function findTowns(data, query) {
+    const q = plain(query), plz = (/^\d{4,5}/.exec(query.trim()) || [""])[0];
+    const hits = towns(data).filter((t) => (q ? plain(t.name).includes(q) : plz && t.plz.startsWith(plz)));
+    const exact = hits.filter((t) => plain(t.name) === q);
+    return (exact.length ? exact : hits).slice(0, 6);
+  }
+  function nearestTown(data, lat, lon) {
+    const away = (f) => (f.lat - lat) ** 2 + ((f.lon - lon) * Math.cos(lat * Math.PI / 180)) ** 2;
+    const f = data.firmen.filter((x) => x.lat && x.ort).sort((a, b) => away(a) - away(b))[0];
+    return f && Math.sqrt(away(f)) * 111 < 5 ? f.ort : "";
+  }
+
+  async function handle(path, method, body, data, query) {
     const m = /^\/api\/firmen\/(\d+)(?:\/(anruf)(?:\/(\d+))?)?$/.exec(path);
     if (method === "GET") {
-      if (path === "/api/firmen") return json(data.firmen.map((s) => summary(data, s)));
+      // Immer alles: online ist es eine Auswahl, und Änderungen auf diesem Gerät sollen sofort sichtbar sein
+      if (path === "/api/firmen") return json({ nr: 0, mehr: false, rest: 0, weg: [], firmen: data.firmen.map((s) => summary(data, s)) });
       if (m && !m[2]) { const f = merged(data, m[1]); return f ? json(f) : json({ detail: "Nicht gefunden" }, 404); }
       if (path === "/api/status") return json({ ...data.status, meldungen: news(data).filter((m) => !m.gelesen).length });
+      if (path === "/api/orte") return json(findTowns(data, query.get("q") || ""));
+      if (path === "/api/ort") return json({ name: nearestTown(data, Number(query.get("lat")), Number(query.get("lon"))) });
       if (path === "/api/meldungen") return json(news(data));
       const fixed = { "/api/wissen": "wissen", "/api/marktpreise": "marktpreise", "/api/anruf-ergebnisse": "anruf_ergebnisse", "/api/einstellungen": "einstellungen" }[path];
       if (fixed) return json(data[fixed]);
@@ -120,6 +148,7 @@
       try { localStorage.setItem(READ, JSON.stringify([...read])); } catch (e) { /* voll */ }
       return json({ ok: true });
     }
+    if (path === "/api/fokus") return json({ ok: true }); // geprüft wird am PC
     if (method === "POST" && path === "/api/sammel" && ["aussortieren", "zurueckholen"].includes(body.aktion)) {
       const all = loadChanges();
       const ids = body.ids.map(String).filter((x) => data.details[x]);
@@ -131,6 +160,7 @@
     const id = m[1];
     const all = loadChanges();
     const ch = all[id] || (all[id] = {});
+    if (method === "PATCH" && !m[2] && body.website !== undefined) return nurAmPc();
     if (method === "PATCH" && !m[2]) {
       for (const k of FIELDS) if (body[k] !== undefined) ch[k] = body[k];
       if (body.aussortiert !== undefined) sortOut(data, id, ch, body.aussortiert);
@@ -176,7 +206,7 @@
     const data = await ready;
     let body = {};
     if (init.body) { try { body = JSON.parse(init.body); } catch (e) { body = {}; } }
-    return handle(url.pathname, (init.method || "GET").toUpperCase(), body, data);
+    return handle(url.pathname, (init.method || "GET").toUpperCase(), body, data, url.searchParams);
   };
 
   // Kurz-Check-Seite: fertiges HTML aus den Daten einsetzen
@@ -197,8 +227,8 @@
     if (!data || !brand) return;
     const p = document.createElement("p");
     p.className = "online-stand";
-    p.textContent = `Stand ${data.stand}`;
-    p.title = "Änderungen von unterwegs (Status, Notizen, Anrufe) bleiben auf diesem Gerät.";
+    p.textContent = `Stand ${data.stand}${data.gesamt > data.firmen.length ? `, ${data.firmen.length} von ${data.gesamt.toLocaleString("de-DE")} Betrieben` : ""}`;
+    p.title = "Online sind deine Listen und die Betriebe mit der besten Chance. Änderungen von unterwegs (Status, Notizen, Anrufe) bleiben auf diesem Gerät.";
     brand.append(p);
   });
 })();

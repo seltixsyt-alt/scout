@@ -2,7 +2,7 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; font-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -42,6 +42,7 @@
       </select>
     </label>
     <button type="submit" id="btn-search">Betriebe suchen</button>
+    <label>Oder <select data-land="suche"></select></label>
     <fieldset class="search-groups">
       <legend>Welche Betriebe? Nichts ausgewählt heißt alle.</legend>
       <div class="chips" id="search-groups"></div>
@@ -63,9 +64,14 @@
       <input type="search" id="f-text" placeholder="Name, Branche, Ort, Domain">
     </label>
 
-    <label class="field">Region
-      <select id="f-region"><option value="">Alle Regionen</option></select>
-    </label>
+    <fieldset class="field immer">
+      <legend>Umkreis</legend>
+      <div class="field-row">
+        <label class="mini">Um <select id="f-mitte"></select></label>
+        <label class="mini">Entfernung <select id="f-km"></select></label>
+      </div>
+      <button type="button" class="link" id="btn-auf-karte">Auf der Karte einstellen</button>
+    </fieldset>
 
     <fieldset class="field call-filters">
       <legend>Zum Anrufen</legend>
@@ -176,8 +182,6 @@
       <label class="field">Ort <select id="f-ort"><option value="">Alle</option></select></label>
     </div>
 
-    <label class="field"><span id="km-label">Max. Entfernung in km</span> <input type="number" id="f-km" min="0" max="100" inputmode="numeric" placeholder="beliebig"></label>
-
     <fieldset class="field">
       <legend>Mindestens</legend>
       <div class="field-row three">
@@ -220,6 +224,11 @@
 
     <div class="list-head">
       <p class="count-line" id="count"></p>
+      <button type="button" class="ghost small" id="kreis-chip" title="Umkreis aufheben" hidden></button>
+      <div class="segmented ansicht" id="ansicht" role="group" aria-label="Darstellung">
+        <button type="button" data-ansicht="liste">Liste</button>
+        <button type="button" data-ansicht="karte">Karte</button>
+      </div>
       <button type="button" class="ghost small" id="btn-select" aria-pressed="false">Auswählen</button>
       <button type="button" class="ghost small" id="btn-filters" aria-controls="filters" aria-expanded="false">Filter</button>
       <label class="sort">Sortieren
@@ -240,6 +249,30 @@
 
     <div class="chips reason-chips" id="reasons" role="group" aria-label="Grund" hidden></div>
     <section class="erfolg" id="erfolg" hidden></section>
+    <section class="karte" id="karte" aria-label="Karte" hidden>
+      <form class="karte-leiste" id="karte-form">
+        <label class="karte-ort">Mitte <input id="karte-ort" placeholder="Ort oder Postleitzahl" autocomplete="off"></label>
+        <button type="submit" class="ghost">Hier</button>
+        <button type="button" class="ghost" id="karte-heim">Zuhause</button>
+        <label class="karte-km">Umkreis <output id="karte-km-text" for="karte-km"></output>
+          <input type="range" id="karte-km" min="0" step="1"></label>
+        <button type="button" class="nur-pc" id="karte-suchen">Neue Betriebe suchen</button>
+        <label class="nur-pc">Oder <select data-land="karte"></select></label>
+        <div class="places" id="karte-orte" hidden></div>
+      </form>
+      <p class="karte-info" id="karte-info"></p>
+      <div class="karte-flaeche" id="karte-flaeche"></div>
+      <ul class="legende" aria-label="Farben auf der Karte">
+        <li><span class="punkt dringend"></span>Bedarf dringend</li>
+        <li><span class="punkt deutlich"></span>deutlich</li>
+        <li><span class="punkt gering"></span>wenig</li>
+        <li><span class="punkt ok"></span>Seite ist ok</li>
+        <li><span class="punkt offen"></span>noch offen</li>
+        <li><b aria-hidden="true">★</b> gemerkt</li>
+        <li><span class="punkt aus"></span>außerhalb</li>
+        <li><span class="strich"></span>schon durchsucht</li>
+      </ul>
+    </section>
     <div class="table-wrap">
       <table id="table">
         <thead>
@@ -258,6 +291,7 @@
       </table>
       <div class="empty" id="empty" hidden></div>
     </div>
+    <button type="button" class="ghost" id="more-rows" hidden></button>
   </main>
 </div>
 
@@ -271,6 +305,8 @@
     <label>Vault-Ordner <input name="vault_path"></label>
     <fieldset>
       <legend>Keys (optional)</legend>
+      <label>Websuche (Tavily) <input name="tavily_key" autocomplete="off"></label>
+      <p class="hint">Sucht zusätzlich wie Google nach der Website, wenn sonst keine zu finden ist. 1.000 Suchen im Monat sind kostenlos, danach hört der Scout von selbst auf. Schlüssel holen: app.tavily.com</p>
       <label>Google Places API <input name="google_key" autocomplete="off"></label>
       <p class="hint">Mehr Betriebe mit Bewertungen und Telefonnummern. Braucht ein Google-Cloud-Konto, ein Freikontingent gibt es jeden Monat.</p>
       <label>PageSpeed API <input name="pagespeed_key" autocomplete="off"></label>
@@ -336,5 +372,6 @@
 <script src="online.js"></script>
 <script src="static/erfolg.js"></script>
 <script src="static/app.js"></script>
+<script src="static/karte.js"></script>
 </body>
 </html>
